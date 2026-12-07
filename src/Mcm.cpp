@@ -160,9 +160,11 @@ namespace Mcm
 
 		struct Config
 		{
-			std::string              name;
+			std::string              name;   // as registered (often a translation key like "$HT_ModName")
+			std::string              shown;  // what the player sees
 			Obj                      obj;
-			std::vector<std::string> pages;
+			std::vector<std::string> pages;       // as registered: what SetPage takes
+			std::vector<std::string> pagesShown;  // what the player sees
 		};
 
 		bool Configs(std::vector<Config>& a_out, std::string& a_error)
@@ -195,6 +197,10 @@ namespace Mcm
 						continue;
 					}
 					c.pages = StringArray(o->GetProperty("Pages"));
+					c.shown = Util::Translate(c.name);
+					for (const auto& pg : c.pages) {
+						c.pagesShown.push_back(Util::Translate(pg));
+					}
 					a_out.push_back(std::move(c));
 				}
 			});
@@ -214,11 +220,11 @@ namespace Mcm
 			const auto           want = Util::Lower(Util::Trim(a_mod));
 			std::vector<Config*> partial;
 			for (auto& c : all) {
-				if (Util::Lower(c.name) == want) {
+				if (Util::Lower(c.name) == want || Util::Lower(c.shown) == want) {
 					a_out = c;
 					return true;
 				}
-				if (Util::Lower(c.name).find(want) != std::string::npos) {
+				if (Util::Lower(c.name).find(want) != std::string::npos || Util::Lower(c.shown).find(want) != std::string::npos) {
 					partial.push_back(&c);
 				}
 			}
@@ -236,27 +242,27 @@ namespace Mcm
 				a_name.clear();
 				a_index = -1;
 				if (!a_c.pages.empty() && a_page.empty()) {
-					a_error = a_c.name + " has pages: name one";
+					a_error = a_c.shown + " has pages: name one";
 					return false;
 				}
 				return true;
 			}
 			const auto want = Util::Lower(Util::Trim(a_page));
 			for (std::size_t i = 0; i < a_c.pages.size(); ++i) {
-				if (Util::Lower(a_c.pages[i]) == want) {
+				if (Util::Lower(a_c.pages[i]) == want || Util::Lower(a_c.pagesShown[i]) == want) {
 					a_name = a_c.pages[i];
 					a_index = static_cast<int>(i);
 					return true;
 				}
 			}
 			for (std::size_t i = 0; i < a_c.pages.size(); ++i) {
-				if (Util::Lower(a_c.pages[i]).find(want) != std::string::npos) {
+				if (Util::Lower(a_c.pagesShown[i]).find(want) != std::string::npos) {
 					a_name = a_c.pages[i];
 					a_index = static_cast<int>(i);
 					return true;
 				}
 			}
-			a_error = a_c.name + " has no page \"" + a_page + "\"";
+			a_error = a_c.shown + " has no page \"" + a_page + "\"";
 			return false;
 		}
 
@@ -289,7 +295,7 @@ namespace Mcm
 		{
 			switch (a_type) {
 			case kTypeToggle: return a_num != 0 ? "on" : "off";
-			case kTypeText: return a_str;
+			case kTypeText: return Util::Translate(a_str);
 			case kTypeSlider: {
 				// the string is the display format, e.g. "{1} sec" or "{0}%"
 				std::string f = a_str.empty() ? "{0}" : a_str;
@@ -304,7 +310,7 @@ namespace Mcm
 				}
 				return Util::Num(a_num);
 			}
-			case kTypeMenu: return a_str;
+			case kTypeMenu: return Util::Translate(a_str);
 			case kTypeColor: return Hex(static_cast<int>(a_num));
 			case kTypeKeymap: return static_cast<int>(a_num) < 0 ? std::string("(none)") : "key code " + std::to_string(static_cast<int>(a_num));
 			default: return {};
@@ -324,7 +330,7 @@ namespace Mcm
 				std::scoped_lock l(g_capLock);
 				g_captured.clear();
 				for (const auto& s : a_args) {
-					g_captured.emplace_back(s.c_str() ? s.c_str() : "");
+					g_captured.emplace_back(Util::Translate(s.c_str() ? s.c_str() : ""));
 				}
 				return;
 			}
@@ -422,6 +428,41 @@ namespace Mcm
 			return true;  // start, default, min, max, interval
 		}
 
+		// the options on the page now in the buffers (no slider ranges or menu choices)
+		std::vector<OptionInfo> Options(const Buffers& a_b)
+		{
+			std::vector<OptionInfo> out;
+			for (int i = 0; i < static_cast<int>(a_b.flags.size()); ++i) {
+				const int type = TypeAt(a_b, i);
+				const int flags = FlagsAt(a_b, i);
+				if (type == kTypeEmpty || (flags & kFlagHidden)) {
+					continue;
+				}
+				OptionInfo o;
+				o.index = i;
+				o.type = TypeName(type);
+				o.text = Util::Translate(At(a_b.text, i));
+				o.value = ValueText(type, At(a_b.str, i), At(a_b.num, i));
+				o.disabled = (flags & kFlagDisabled) != 0;
+				out.push_back(std::move(o));
+			}
+			return out;
+		}
+
+		// what every MCM page shows, read once per game session for mcm_search ("mod|page", as the player sees them)
+		std::mutex                                     g_cacheLock;
+		std::map<std::string, std::vector<OptionInfo>> g_cache;
+
+		std::string CacheKey(const std::string& a_mod, const std::string& a_page) { return a_mod + "|" + a_page; }
+
+		void Forget(const std::string& a_mod)
+		{
+			std::scoped_lock l(g_cacheLock);
+			for (auto it = g_cache.begin(); it != g_cache.end();) {
+				it = it->first.rfind(a_mod + "|", 0) == 0 ? g_cache.erase(it) : std::next(it);
+			}
+		}
+
 		bool Prepare(const std::string& a_mod, const std::string& a_page, Session& s, std::string& a_error)
 		{
 			if (!FindConfig(a_mod, s.cfg, a_error)) {
@@ -440,7 +481,7 @@ namespace Mcm
 		}
 		a_out.clear();
 		for (auto& c : all) {
-			a_out.push_back({ c.name, c.pages });
+			a_out.push_back({ c.shown, c.pagesShown });
 		}
 		std::sort(a_out.begin(), a_out.end(), [](const ModInfo& a, const ModInfo& b) { return Util::Lower(a.name) < Util::Lower(b.name); });
 		return true;
@@ -458,35 +499,30 @@ namespace Mcm
 			Close(s);
 			return false;
 		}
-		a_out.clear();
-		for (int i = 0; i < static_cast<int>(s.buf.flags.size()); ++i) {
-			const int type = TypeAt(s.buf, i);
-			const int flags = FlagsAt(s.buf, i);
-			if (type == kTypeEmpty || (flags & kFlagHidden)) {
-				continue;
-			}
-			OptionInfo o;
-			o.index = i;
-			o.type = TypeName(type);
-			o.text = At(s.buf.text, i);
-			o.value = ValueText(type, At(s.buf.str, i), At(s.buf.num, i));
-			o.disabled = (flags & kFlagDisabled) != 0;
-			if (a_details && !o.disabled) {
+		a_out = Options(s.buf);
+		{
+			std::scoped_lock l(g_cacheLock);
+			g_cache[CacheKey(s.cfg.shown, s.pageIndex >= 0 ? s.cfg.pagesShown[static_cast<std::size_t>(s.pageIndex)] : std::string())] = a_out;
+		}
+		if (a_details) {
+			for (auto& o : a_out) {
+				if (o.disabled) {
+					continue;
+				}
 				std::string err;
-				if (type == kTypeSlider) {
+				if (o.type == "slider") {
 					std::vector<double> p;
-					if (SliderParams(s, i, p, err) && p.size() >= 5) {
+					if (SliderParams(s, o.index, p, err) && p.size() >= 5) {
 						o.range = Util::Num(p[2]) + " to " + Util::Num(p[3]) + ", step " + Util::Num(p[4]) + ", default " + Util::Num(p[1]);
 					}
-				} else if (type == kTypeMenu) {
+				} else if (o.type == "menu") {
 					int cur = -1;
-					MenuChoices(s, i, o.choices, cur, err);
+					MenuChoices(s, o.index, o.choices, cur, err);
 				}
 			}
-			a_out.push_back(std::move(o));
 		}
 		Close(s);
-		spdlog::info("MCM: read {} / {} ({} options)", s.cfg.name, s.page, a_out.size());
+		spdlog::info("MCM: read {} / {} ({} options)", s.cfg.shown, Util::Translate(s.page), a_out.size());
 		return true;
 	}
 
@@ -633,8 +669,101 @@ namespace Mcm
 			after = ValueText(TypeAt(s.buf, i), At(s.buf.str, i), At(s.buf.num, i));
 		}
 		Close(s);
-		a_result = "done: \"" + At(s.buf.text, i) + "\" was " + before + ", now shows " + after;
+		Forget(s.cfg.shown);
+		a_result = "done: \"" + Util::Translate(At(s.buf.text, i)) + "\" was " + before + ", now shows " + after;
 		spdlog::info("MCM: {} / {} option {} -> {} ({})", s.cfg.name, s.page, i, a_value, a_result);
+		return true;
+	}
+
+	bool Search(const std::vector<std::string>& a_terms, std::vector<Hit>& a_out, bool& a_complete, std::string& a_error)
+	{
+		std::scoped_lock    l(g_lock);
+		std::vector<Config> all;
+		if (!Configs(all, a_error)) {
+			return false;
+		}
+		std::vector<std::string> terms;
+		for (const auto& t : a_terms) {
+			const auto x = Util::Lower(Util::Trim(t));
+			if (!x.empty()) {
+				terms.push_back(x);
+			}
+		}
+		if (terms.empty()) {
+			a_error = "nothing to search for";
+			return false;
+		}
+		const auto matches = [&](const std::string& a_text) {
+			const auto low = Util::Lower(a_text);
+			return std::any_of(terms.begin(), terms.end(), [&](const std::string& t) { return low.find(t) != std::string::npos; });
+		};
+
+		a_out.clear();
+		a_complete = true;
+		const auto                          deadline = std::chrono::steady_clock::now() + 150s;
+		std::optional<Util::PapyrusWindow> papyrus;
+		for (auto& c : all) {
+			std::vector<std::pair<std::string, int>> pages;  // shown name, index (-1: a menu without pages)
+			if (c.pages.empty()) {
+				pages.emplace_back(std::string(), -1);
+			}
+			for (std::size_t i = 0; i < c.pages.size(); ++i) {
+				pages.emplace_back(c.pagesShown[i], static_cast<int>(i));
+			}
+			// the mod's or a page's own name
+			for (const auto& [shown, idx] : pages) {
+				if (matches(c.shown) || (!shown.empty() && matches(shown))) {
+					a_out.push_back({ c.shown, shown, {}, true });
+				}
+			}
+			// the options: from the cache, else read now (one OpenConfig per mod)
+			bool opened = false;
+			for (const auto& [shown, idx] : pages) {
+				std::vector<OptionInfo> opts;
+				bool                    have = false;
+				{
+					std::scoped_lock cl(g_cacheLock);
+					if (auto it = g_cache.find(CacheKey(c.shown, shown)); it != g_cache.end()) {
+						opts = it->second;
+						have = true;
+					}
+				}
+				if (!have) {
+					if (std::chrono::steady_clock::now() > deadline) {
+						a_complete = false;
+						continue;
+					}
+					if (!papyrus) {
+						papyrus.emplace();
+					}
+					std::string err;
+					if (!opened) {
+						if (!Call(c.obj, "OpenConfig", RE::MakeFunctionArguments(), err, 10s)) {
+							spdlog::warn("MCM search: {} did not open: {}", c.shown, err);
+							break;
+						}
+						opened = true;
+					}
+					if (idx >= 0 && !Call(c.obj, "SetPage", RE::MakeFunctionArguments(RE::BSFixedString(c.pages[static_cast<std::size_t>(idx)]), static_cast<std::int32_t>(idx)), err, 10s)) {
+						spdlog::warn("MCM search: {} / {} did not open: {}", c.shown, shown, err);
+						continue;
+					}
+					opts = Options(ReadBuffers(c.obj));
+					std::scoped_lock cl(g_cacheLock);
+					g_cache[CacheKey(c.shown, shown)] = opts;
+				}
+				for (const auto& o : opts) {
+					if (o.type != "header" && (matches(o.text) || matches(o.value))) {
+						a_out.push_back({ c.shown, shown, o, false });
+					}
+				}
+			}
+			if (opened) {
+				std::string ignore;
+				Call(c.obj, "CloseConfig", RE::MakeFunctionArguments(), ignore, 10s);
+			}
+		}
+		spdlog::info("MCM search: {} hits{}", a_out.size(), a_complete ? "" : " (time ran out: not every page was read)");
 		return true;
 	}
 

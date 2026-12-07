@@ -24,7 +24,17 @@ namespace Mcm
 		bool                     disabled = false;
 	};
 
+	struct Hit
+	{
+		std::string mod, page;  // as the player sees them
+		OptionInfo  option;
+		bool        nameOnly = false;  // the mod's or the page's name matched
+	};
+
 	bool Mods(std::vector<ModInfo>& a_out, std::string& a_error);
+	// every page of every MCM, matched against the words (any of them); pages read once are kept for the session.
+	// a_complete false: time ran out before every page was read (ask again: the rest is read then)
+	bool Search(const std::vector<std::string>& a_terms, std::vector<Hit>& a_out, bool& a_complete, std::string& a_error);
 	bool ReadPage(const std::string& a_mod, const std::string& a_page, bool a_details, std::vector<OptionInfo>& a_out, std::string& a_error);
 	bool Set(const std::string& a_mod, const std::string& a_page, int a_option, const std::string& a_value, std::string& a_result);
 

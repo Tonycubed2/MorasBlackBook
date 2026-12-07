@@ -61,11 +61,18 @@ namespace Page
 				"- f1_list: the F1 menu. Without search or page it lists the pages; with them it lists the options, each with an id, the "
 				"page, where on the page (tab / section), its kind, label, current value, and range or choices. f1_set changes one by id "
 				"(buttons: value \"\" presses them). Ids come from the latest f1_list.\n"
+				"- mcm_search: searches EVERY MCM at once: mod names, page names, and every option's text and value. Give several words "
+				"(synonyms). The first search of a session reads all MCM pages and can take a minute; later ones are fast.\n"
 				"- mcm_list: the mods that have an MCM menu and their pages. mcm_page: the options of one page, each with its index, type, "
 				"text and value (details=true adds slider ranges and menu choices: slower). mcm_set changes one by index.\n"
 				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
 				"\nHOW TO WORK\n"
 				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
+				"- FINDING A SETTING: always search BOTH places, mcm_search and f1_list with search, each with several words at once: the "
+				"player's words plus synonyms and related words (for a helmet: helmet, helm, hood, headgear, head, hat, mask). A feature is "
+				"often named differently in the menu (\"Helmet Toggle\", \"Hide headgear\", \"Show head slot\"), and a mod's MCM name "
+				"may not say what it does: open the pages of mods whose name fits (mcm_page). Only after both searches with synonyms "
+				"found nothing say that no installed mod has it, and say what you searched for.\n"
 				"- When a request is unclear or several options could match, ask the player which one (name them).\n"
 				"- Change exactly what was asked, nothing more. Before each change say in one short sentence what you will do; the player "
 				"may have to approve it, and if they do not, do not retry: ask what they want instead.\n"
@@ -144,7 +151,9 @@ namespace Page
 			return {
 				{ "f1_list", "The F1 menu (SKSE Menu Framework). No arguments: the list of pages with how many options each has. "
 							 "With search and/or page: the matching options with their ids.",
-					R"J({"type":"object","properties":{"page":{"type":"string","description":"only pages whose path contains this"},"search":{"type":"string","description":"only options whose label, section or page contains this (not case-sensitive)"}}})J" },
+					R"J({"type":"object","properties":{"page":{"type":"string","description":"only pages whose path contains this"},"search":{"type":"string","description":"words separated by commas: options whose label, section or page contains any of them (not case-sensitive), e.g. "helmet, helm, hood, head""}}})J" },
+				{ "mcm_search", "Search every MCM menu at once: mod names, page names, option texts and values. Matches any of the words.",
+					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"several words and synonyms, e.g. ["helmet","helm","hood","headgear","hat"]"}},"required":["words"]})J" },
 				{ "f1_set", "Change one F1 option by its id from f1_list (buttons: value \"\" presses it).",
 					R"J({"type":"object","properties":{"id":{"type":"integer"},"value":{"type":"string","description":"on/off, a number, a choice, a text, [1, 2, 3] for several numbers, #RRGGBB"},"why":{"type":"string","description":"one plain sentence for the player: what this changes"}},"required":["id","value"]})J" },
 				{ "mcm_list", "The mods that have an MCM menu, with their pages.",
@@ -216,13 +225,29 @@ namespace Page
 					}
 					return Cut(out);
 				}
+				std::vector<std::string> words;
+				{
+					std::string cur;
+					for (char c : search + ",") {
+						if (c == ',' || c == '|') {
+							if (!Util::Trim(cur).empty()) {
+								words.push_back(Util::Trim(cur));
+							}
+							cur.clear();
+						} else {
+							cur += c;
+						}
+					}
+				}
+				const auto any = [&](const F1::Option& o) {
+					return words.empty() || std::any_of(words.begin(), words.end(), [&](const std::string& w) {
+						return Contains(o.label, w) || Contains(o.where, w) || Contains(o.page, w);
+					});
+				};
 				std::string out;
 				int         shown = 0;
 				for (const auto& o : opts) {
-					if (!Contains(o.page, page)) {
-						continue;
-					}
-					if (!search.empty() && !Contains(o.label, search) && !Contains(o.where, search) && !Contains(o.page, search)) {
+					if (!Contains(o.page, page) || !any(o)) {
 						continue;
 					}
 					out += "[" + std::to_string(o.id) + "] " + o.page + (o.where.empty() ? "" : " > " + o.where) + " | " + o.kind + " \"" + o.label + "\"";
@@ -294,6 +319,33 @@ namespace Page
 					out += "\n";
 				}
 				return Cut(out.empty() ? std::string("nothing matches") : out);
+			}
+			if (name == "mcm_search") {
+				const auto words = args.list("words");
+				std::string joined;
+				for (const auto& w : words) {
+					joined += (joined.empty() ? "" : ", ") + w;
+				}
+				a_shown = "searched every MCM for: " + joined;
+				std::vector<Mcm::Hit> hits;
+				bool                  complete = true;
+				std::string           err;
+				if (!Mcm::Search(words, hits, complete, err)) {
+					return fail(err);
+				}
+				std::string out;
+				for (const auto& h : hits) {
+					if (h.nameOnly) {
+						out += "MOD/PAGE NAME: " + h.mod + (h.page.empty() ? "" : " / " + h.page) + "\n";
+						continue;
+					}
+					out += h.mod + (h.page.empty() ? "" : " / " + h.page) + " [" + std::to_string(h.option.index) + "] " + h.option.type + " \"" +
+					       h.option.text + "\"" + (h.option.value.empty() ? "" : " = " + h.option.value) + (h.option.disabled ? " (greyed out)" : "") + "\n";
+				}
+				if (!complete) {
+					out += "(time ran out before every MCM page was read: search again to read the rest)\n";
+				}
+				return Cut(out.empty() ? std::string("nothing matches in any MCM") : out);
 			}
 			if (name == "mcm_page") {
 				const auto mod = args.str("mod"), page = args.str("page");
