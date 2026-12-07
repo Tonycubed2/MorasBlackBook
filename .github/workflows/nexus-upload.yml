@@ -134,8 +134,9 @@ jobs:
             echo "Release $tag already exists, leaving it as it is"
           else
             cp MorasBlackBook.zip "MorasBlackBook-$VERSION.zip"
-            printf '%s\n' "${NOTES:-Mora's Black Book $VERSION}" > notes.txt
-            gh release create "$tag" "MorasBlackBook-$VERSION.zip" --target "$GITHUB_SHA" --title "Mora's Black Book $VERSION" --notes-file notes.txt --prerelease
+            title="Mora's Black Book $VERSION"
+            printf '%s\n' "${NOTES:-$title}" > notes.txt
+            gh release create "$tag" "MorasBlackBook-$VERSION.zip" --target "$GITHUB_SHA" --title "$title" --notes-file notes.txt --prerelease
           fi
 
       # The changelog is posted BEFORE the file: an entry added through the API only shows on the
