@@ -23,27 +23,30 @@ namespace AiSource
 	void Load();
 	void Save();
 
-	Kind        GetKind();
-	void        SetKind(Kind a_kind);
+	// a_slot 0: the main AI; 1: the second AI, asked before Mora says that something does not exist
+	Kind        GetKind(int a_slot);
+	void        SetKind(int a_slot, Kind a_kind);
 	bool        AskBeforeChanges();
 	void        SetAskBeforeChanges(bool a_ask);
+	bool        SecondEnabled();
+	void        SetSecondEnabled(bool a_on);
 
-	// the settings for the chosen source; false + why it cannot be used
-	bool Build(ai::Settings& a_out, std::string& a_why);
+	// the settings for the slot's chosen source; false + why it cannot be used
+	bool Build(int a_slot, ai::Settings& a_out, std::string& a_why);
 	// a short line for the page: "OpenRouter - deepseek/... (from CHIM)"
-	std::string Describe();
+	std::string Describe(int a_slot);
 
 	// ReSaver Plus
 	bool ReadResaver(ai::Settings& a_out, std::string& a_why, std::string& a_copiedOn);
 
 	// CHIM: slow (starts wsl.exe), call it off the render thread
 	bool                       FindChim(std::vector<ChimConnector>& a_out, std::string& a_why);
-	std::string                ChimChoice();
-	void                       SetChimChoice(const std::string& a_label);
+	std::string                ChimChoice(int a_slot);
+	void                       SetChimChoice(int a_slot, const std::string& a_label);
 	std::vector<ChimConnector> ChimCache();
 	void                       SetChimCache(std::vector<ChimConnector> a_list);
 
 	// own settings (the key is kept encrypted for this Windows user)
-	ai::Settings Own();
-	void         SetOwn(const ai::Settings& a_s);
+	ai::Settings Own(int a_slot);
+	void         SetOwn(int a_slot, const ai::Settings& a_s);
 }

@@ -6,18 +6,27 @@
 #include "gui/Net.h"
 
 #include <regex>
+#include <sstream>
 
 namespace AiSource
 {
 	namespace
 	{
-		std::mutex                 g_lock;
-		Kind                       g_kind = Kind::kResaver;
+		std::mutex g_lock;
+		struct Slot
+		{
+			Kind         kind = Kind::kResaver;
+			std::string  chimChoice;
+			ai::Settings own;
+			std::string  ownKeyStored;  // "dpapi:..." as kept in the file
+		};
+		Slot                       g_slots[2];
 		bool                       g_ask = true;
-		std::string                g_chimChoice;
+		bool                       g_second = false;  // ask the second AI before saying something does not exist
 		std::vector<ChimConnector> g_chim;
-		ai::Settings               g_own;
-		std::string                g_ownKeyStored;  // "dpapi:..." as kept in the file
+
+		int S(int a_slot) { return a_slot == 1 ? 1 : 0; }
+		std::string Suffix(int a_slot) { return a_slot == 1 ? "_2" : ""; }
 
 		// the game's working folder is the game folder; Mod Organizer shows its virtual Data folder there
 		std::filesystem::path IniPath() { return std::filesystem::path("Data") / "SKSE" / "Plugins" / "MorasBlackBook_AI.ini"; }
@@ -250,30 +259,41 @@ namespace AiSource
 		if (!f) {
 			return;
 		}
-		std::string copied;
-		ParseResaver(f, g_own, copied, g_ownKeyStored);
-		g_own.apiKey = net::UnprotectSecret(g_ownKeyStored);
-		ai::FixApi(g_own);
-		f.clear();
-		f.seekg(0);
+		std::map<std::string, std::string> v;
 		for (std::string line; std::getline(f, line);) {
 			if (!line.empty() && line.back() == '\r') {
 				line.pop_back();
 			}
 			const auto eq = line.find('=');
-			if (eq == std::string::npos) {
+			if (eq == std::string::npos || line[0] == ';') {
 				continue;
 			}
-			const auto k = line.substr(0, eq), v = line.substr(eq + 1);
-			if (k == "source") {
-				g_kind = static_cast<Kind>(std::clamp(std::atoi(v.c_str()), 0, 2));
-			} else if (k == "ask") {
-				g_ask = v != "0";
-			} else if (k == "chim_connector") {
-				g_chimChoice = v;
-			}
+			v[line.substr(0, eq)] = line.substr(eq + 1);
 		}
-		spdlog::info("AI: source {} loaded", static_cast<int>(g_kind));
+		auto get = [&](const std::string& k) { auto it = v.find(k); return it == v.end() ? std::string() : it->second; };
+		for (int i = 0; i < 2; ++i) {
+			auto&      sl = g_slots[i];
+			const auto x = Suffix(i);
+			if (!get("source" + x).empty()) {
+				sl.kind = static_cast<Kind>(std::clamp(std::atoi(get("source" + x).c_str()), 0, 2));
+			}
+			sl.chimChoice = get("chim_connector" + x);
+			// the own settings use ReSaver Plus's key names (ai_preset, ai_url...), with _2 for the second AI
+			std::stringstream ss;
+			for (const char* k : { "ai_preset", "ai_api", "ai_url", "ai_key", "ai_model", "ai_max_tokens", "ai_timeout" }) {
+				const auto val = get(std::string(k) + x);
+				if (!val.empty()) {
+					ss << k << "=" << val << "\n";
+				}
+			}
+			std::string copied;
+			ParseResaver(ss, sl.own, copied, sl.ownKeyStored);
+			sl.own.apiKey = net::UnprotectSecret(sl.ownKeyStored);
+			ai::FixApi(sl.own);
+		}
+		g_ask = get("ask") != "0";
+		g_second = get("second") == "1";
+		spdlog::info("AI: main source {}, second AI {}", static_cast<int>(g_slots[0].kind), g_second ? "on" : "off");
 	}
 
 	void Save()
@@ -286,30 +306,36 @@ namespace AiSource
 			spdlog::error("AI: could not write {}", IniPath().string());
 			return;
 		}
-		f << "; Mora's Black Book: where its AI comes from. source: 0 ReSaver Plus, 1 CHIM, 2 own settings below.\n";
-		f << "; The API key is encrypted for this Windows user.\n";
-		f << "source=" << static_cast<int>(g_kind) << "\n";
+		f << "; Mora's Black Book: where its AI comes from. source: 0 ReSaver Plus, 1 CHIM, 2 own settings.\n";
+		f << "; Keys ending in _2 are the second AI (asked before Mora says something does not exist).\n";
+		f << "; API keys are encrypted for this Windows user.\n";
 		f << "ask=" << (g_ask ? 1 : 0) << "\n";
-		f << "chim_connector=" << g_chimChoice << "\n";
-		f << "ai_preset=" << g_own.preset << "\n";
-		f << "ai_api=" << (g_own.api == ai::Api::kAnthropic ? "anthropic" : "openai") << "\n";
-		f << "ai_url=" << g_own.baseUrl << "\n";
-		f << "ai_key=" << g_ownKeyStored << "\n";
-		f << "ai_model=" << g_own.model << "\n";
-		f << "ai_max_tokens=" << g_own.maxTokens << "\n";
-		f << "ai_timeout=" << g_own.timeoutSeconds << "\n";
+		f << "second=" << (g_second ? 1 : 0) << "\n";
+		for (int i = 0; i < 2; ++i) {
+			const auto& sl = g_slots[i];
+			const auto  x = Suffix(i);
+			f << "source" << x << "=" << static_cast<int>(sl.kind) << "\n";
+			f << "chim_connector" << x << "=" << sl.chimChoice << "\n";
+			f << "ai_preset" << x << "=" << sl.own.preset << "\n";
+			f << "ai_api" << x << "=" << (sl.own.api == ai::Api::kAnthropic ? "anthropic" : "openai") << "\n";
+			f << "ai_url" << x << "=" << sl.own.baseUrl << "\n";
+			f << "ai_key" << x << "=" << sl.ownKeyStored << "\n";
+			f << "ai_model" << x << "=" << sl.own.model << "\n";
+			f << "ai_max_tokens" << x << "=" << sl.own.maxTokens << "\n";
+			f << "ai_timeout" << x << "=" << sl.own.timeoutSeconds << "\n";
+		}
 	}
 
-	Kind GetKind()
+	Kind GetKind(int a_slot)
 	{
 		std::scoped_lock l(g_lock);
-		return g_kind;
+		return g_slots[S(a_slot)].kind;
 	}
-	void SetKind(Kind a_kind)
+	void SetKind(int a_slot, Kind a_kind)
 	{
 		{
 			std::scoped_lock l(g_lock);
-			g_kind = a_kind;
+			g_slots[S(a_slot)].kind = a_kind;
 		}
 		Save();
 	}
@@ -326,6 +352,19 @@ namespace AiSource
 		}
 		Save();
 	}
+	bool SecondEnabled()
+	{
+		std::scoped_lock l(g_lock);
+		return g_second;
+	}
+	void SetSecondEnabled(bool a_on)
+	{
+		{
+			std::scoped_lock l(g_lock);
+			g_second = a_on;
+		}
+		Save();
+	}
 
 	bool ReadResaver(ai::Settings& a_out, std::string& a_why, std::string& a_copiedOn)
 	{
@@ -335,7 +374,7 @@ namespace AiSource
 			        "once while the game runs (ReSaverHelper keeps the settings in ReSaverHelper_AI.ini).";
 			return false;
 		}
-		std::string stored;
+		std::string  stored;
 		ai::Settings s;
 		ParseResaver(f, s, a_copiedOn, stored);
 		s.apiKey = net::UnprotectSecret(stored);
@@ -369,16 +408,16 @@ namespace AiSource
 		return false;
 	}
 
-	std::string ChimChoice()
+	std::string ChimChoice(int a_slot)
 	{
 		std::scoped_lock l(g_lock);
-		return g_chimChoice;
+		return g_slots[S(a_slot)].chimChoice;
 	}
-	void SetChimChoice(const std::string& a_label)
+	void SetChimChoice(int a_slot, const std::string& a_label)
 	{
 		{
 			std::scoped_lock l(g_lock);
-			g_chimChoice = a_label;
+			g_slots[S(a_slot)].chimChoice = a_label;
 		}
 		Save();
 	}
@@ -393,32 +432,33 @@ namespace AiSource
 		g_chim = std::move(a_list);
 	}
 
-	ai::Settings Own()
+	ai::Settings Own(int a_slot)
 	{
 		std::scoped_lock l(g_lock);
-		return g_own;
+		return g_slots[S(a_slot)].own;
 	}
-	void SetOwn(const ai::Settings& a_s)
+	void SetOwn(int a_slot, const ai::Settings& a_s)
 	{
 		{
 			std::scoped_lock l(g_lock);
-			g_own = a_s;
-			ai::FixApi(g_own);
-			g_ownKeyStored = net::ProtectSecret(a_s.apiKey);
+			auto&            sl = g_slots[S(a_slot)];
+			sl.own = a_s;
+			ai::FixApi(sl.own);
+			sl.ownKeyStored = net::ProtectSecret(a_s.apiKey);
 		}
 		Save();
 	}
 
-	bool Build(ai::Settings& a_out, std::string& a_why)
+	bool Build(int a_slot, ai::Settings& a_out, std::string& a_why)
 	{
-		switch (GetKind()) {
+		switch (GetKind(a_slot)) {
 		case Kind::kResaver: {
 			std::string copied;
 			return ReadResaver(a_out, a_why, copied);
 		}
 		case Kind::kChim: {
 			const auto list = ChimCache();
-			const auto want = ChimChoice();
+			const auto want = ChimChoice(a_slot);
 			if (list.empty()) {
 				a_why = "press \"Find CHIM\" first";
 				return false;
@@ -435,7 +475,7 @@ namespace AiSource
 		}
 		case Kind::kOwn:
 		default: {
-			a_out = Own();
+			a_out = Own(a_slot);
 			if (!a_out.configured()) {
 				a_why = "fill in the engine and model, then press Save";
 				return false;
@@ -445,14 +485,15 @@ namespace AiSource
 		}
 	}
 
-	std::string Describe()
+	std::string Describe(int a_slot)
 	{
 		ai::Settings s;
 		std::string  why;
-		if (!Build(s, why)) {
+		if (!Build(a_slot, s, why)) {
 			return why;
 		}
-		const char* from = GetKind() == Kind::kResaver ? "from ReSaver Plus" : GetKind() == Kind::kChim ? "from CHIM" : "own settings";
+		const auto  k = GetKind(a_slot);
+		const char* from = k == Kind::kResaver ? "from ReSaver Plus" : k == Kind::kChim ? "from CHIM" : "own settings";
 		return std::string(ai::Presets()[static_cast<std::size_t>(s.preset)].name) + " - " + s.model + "  (" + from + ")";
 	}
 }

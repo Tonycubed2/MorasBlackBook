@@ -34,21 +34,125 @@ namespace Page
 		char        g_input[4096] = {};
 		std::size_t g_seenRevision = 0;
 
-		// own-settings editor
-		ai::Settings             g_edit;
-		bool                     g_editLoaded = false;
-		char                     g_url[512] = {};
-		char                     g_key[512] = {};
-		char                     g_model[256] = {};
-		std::atomic<bool>        g_listing{ false };
-		std::mutex               g_modelsLock;
-		std::vector<std::string> g_models;
-		std::string              g_modelsNote;
+		// own-settings editor, one per AI (0 main, 1 second)
+		struct Editor
+		{
+			ai::Settings             edit;
+			bool                     loaded = false;
+			char                     url[512] = {};
+			char                     key[512] = {};
+			char                     model[256] = {};
+			std::atomic<bool>        listing{ false };
+			std::mutex               modelsLock;
+			std::vector<std::string> models;
+			std::string              modelsNote;
+		};
+		Editor g_editors[2];
 
 		// CHIM finder
 		std::atomic<bool> g_findingChim{ false };
 		std::mutex        g_chimLock;
 		std::string       g_chimNote;
+
+		// the second AI's own conversation (never deleted, like the main one)
+		ai::Chat& Chat2()
+		{
+			static auto* chat = new ai::Chat();
+			return *chat;
+		}
+
+		// ---------------------------------------------------------------- how the page looks (MorasBlackBook.ini)
+		struct Look
+		{
+			float       bg[3] = { 0.0f, 0.0f, 0.0f };          // black
+			float       text[3] = { 0.62f, 0.82f, 1.0f };      // light blue: reads well on black
+			float       you[3] = { 0.55f, 0.9f, 0.55f };       // "You:"
+			float       mora[3] = { 1.0f, 0.82f, 0.4f };       // "Mora:"
+			float       opacity = 0.95f;
+			float       scale = 1.0f;                          // text size
+			std::string font;                                  // a font file in Data\SKSE\Plugins\Fonts, "" = the menu's own
+		};
+		Look g_look;
+		bool g_lookLoaded = false;
+
+		std::filesystem::path LookPath() { return std::filesystem::path("Data") / "SKSE" / "Plugins" / "MorasBlackBook.ini"; }
+
+		void SaveLook()
+		{
+			std::ofstream f(LookPath(), std::ios::binary | std::ios::trunc);
+			if (!f) {
+				return;
+			}
+			auto col = [&](const char* k, const float* c) { f << k << "=" << c[0] << "," << c[1] << "," << c[2] << "\n"; };
+			f << "; Mora's Black Book: how the chat page looks (also set on the page, under \"How it looks\")\n";
+			col("background", g_look.bg);
+			col("text", g_look.text);
+			col("you", g_look.you);
+			col("mora", g_look.mora);
+			f << "opacity=" << g_look.opacity << "\n";
+			f << "text_size=" << g_look.scale << "\n";
+			f << "font=" << g_look.font << "\n";
+		}
+
+		void LoadLook()
+		{
+			g_lookLoaded = true;
+			std::ifstream f(LookPath(), std::ios::binary);
+			auto          col = [](const std::string& v, float* c) {
+                float a, b, d;
+                if (std::sscanf(v.c_str(), "%f,%f,%f", &a, &b, &d) == 3) {
+                    c[0] = std::clamp(a, 0.0f, 1.0f);
+                    c[1] = std::clamp(b, 0.0f, 1.0f);
+                    c[2] = std::clamp(d, 0.0f, 1.0f);
+                }
+			};
+			for (std::string l; std::getline(f, l);) {
+				if (!l.empty() && l.back() == '\r') {
+					l.pop_back();
+				}
+				const auto eq = l.find('=');
+				if (eq == std::string::npos || l[0] == ';') {
+					continue;
+				}
+				const auto k = l.substr(0, eq), v = l.substr(eq + 1);
+				if (k == "background") {
+					col(v, g_look.bg);
+				} else if (k == "text") {
+					col(v, g_look.text);
+				} else if (k == "you") {
+					col(v, g_look.you);
+				} else if (k == "mora") {
+					col(v, g_look.mora);
+				} else if (k == "opacity") {
+					g_look.opacity = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.3f, 1.0f);
+				} else if (k == "text_size") {
+					g_look.scale = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.6f, 2.5f);
+				} else if (k == "font") {
+					g_look.font = v;
+				}
+			}
+		}
+
+		// fonts the menu loaded at start: the font files in Data\SKSE\Plugins\Fonts (not the icon fonts)
+		std::vector<std::string> Fonts()
+		{
+			static std::vector<std::string> list;
+			static bool                     done = false;
+			if (!done) {
+				done = true;
+				std::error_code ec;
+				for (std::filesystem::directory_iterator it(std::filesystem::path("Data") / "SKSE" / "Plugins" / "Fonts", ec), end; !ec && it != end; it.increment(ec)) {
+					const auto ext = Util::Lower(it->path().extension().string());
+					const auto name = it->path().filename().string();
+					if ((ext == ".ttf" || ext == ".otf") && Util::Lower(name).rfind("fa-", 0) != 0) {
+						list.push_back(name);
+					}
+				}
+			}
+			return list;
+		}
+
+		im::ImVec4 V4(const float* c, float a = 1.0f) { return im::ImVec4(c[0], c[1], c[2], a); }
 
 		// ---------------------------------------------------------------- what the AI is told
 		std::string SystemPrompt()
@@ -73,6 +177,8 @@ namespace Page
 				"- mod_check: why an installed mod may not work or show its menu: are its plugins loaded and their masters present, are "
 				"its SKSE DLLs loaded (and what SKSE's log says), is its MCM listed by SkyUI. mcm_missing: every MCM the game loaded "
 				"that SkyUI does not list. mcm_fix: makes one of those register (starts its quest if stopped).\n"
+				"- second_opinion: asks a second AI engine (when the player set one up) to look for the same thing with the same "
+				"search tools. It cannot change anything.\n"
 				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
 				"\nHOW TO WORK\n"
 				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
@@ -84,6 +190,9 @@ namespace Page
 				"what you searched for. A mod that matches only in passing (a follower option, a compatibility patch, an armor called "
 				"\"Hide Armor\") is not the answer: read its description (mod_info) to be sure. If the right mod is installed but its "
 				"menu was not found, say which mod it is, what its description says about using it, and where its settings should be.\n"
+				"- SECOND OPINION: before you tell the player that a setting or a mod for what they want does not exist, call "
+				"second_opinion with their request and what you already searched. If it finds something, check it yourself with the "
+				"list tools before you use it. If no second AI is set up, the tool says so: then just answer.\n"
 				"- VET IT THE FIRST TIME: when you find the mod for the job but its menu does not show or it seems not to work, check it "
 				"right away without being asked: mod_check on it, then read its requirements in mod_info (the Nexus description: "
 				"\"Requirements\", \"requires\", \"needs\") and check EACH one with mods_search. Report plainly: which requirements are "
@@ -188,6 +297,8 @@ namespace Page
 					R"J({"type":"object","properties":{}})J" },
 				{ "mcm_fix", "Make one unlisted MCM register with SkyUI: starts its quest if stopped, else has it register again. Can take up to 40 seconds.",
 					R"J({"type":"object","properties":{"quest_id":{"type":"string","description":"the quest id from mcm_missing or mod_check, 8 hex digits"},"why":{"type":"string"}},"required":["quest_id"]})J" },
+				{ "second_opinion", "Ask the second AI engine (if the player set one up) to search for the same thing with the same read-only tools. Use it before saying something does not exist.",
+					R"J({"type":"object","properties":{"request":{"type":"string","description":"what the player wants, in their words"},"searched":{"type":"string","description":"what you already searched for and found"}},"required":["request"]})J" },
 				{ "stats", "The player's stats: base, current, permanent and temporary bonuses, damage, and the standard (start) value.",
 					R"J({"type":"object","properties":{}})J" },
 				{ "stats_set_base", "Set one stat's base value.",
@@ -211,6 +322,82 @@ namespace Page
 				a_s += "\n... (cut: search for something narrower)";
 			}
 			return a_s;
+		}
+
+		// what the second AI may use: every tool that only reads
+		std::vector<ai::Tool> ReadOnlyTools()
+		{
+			static const std::set<std::string> changes{ "f1_set", "mcm_set", "mcm_fix", "stats_set_base", "stats_clear_bonuses", "stats_reset", "second_opinion" };
+			std::vector<ai::Tool>                out;
+			for (auto& t : Tools()) {
+				if (!changes.contains(t.name)) {
+					out.push_back(t);
+				}
+			}
+			return out;
+		}
+
+		std::string SecondPrompt()
+		{
+			return SystemPrompt() +
+			       "\nYOU ARE THE SECOND OPINION. Another AI already searched and found nothing that does what the player wants. Search "
+			       "again, thoroughly and differently: more synonyms, the installed mods and their descriptions, every MCM and F1 page "
+			       "that could fit. You cannot change anything. Answer with exactly where the setting or mod is (mod name, MCM page and "
+			       "option index, or F1 option id) and how to use it, or say plainly that it does not exist and what you searched.\n";
+		}
+
+		std::string Exec(const ai::ToolCall& a_call, std::string& a_shown, bool& a_error);
+
+		std::string SecondOpinion(const std::string& a_request, const std::string& a_searched, std::string& a_shown, bool& a_error)
+		{
+			ai::Settings s;
+			std::string  why;
+			if (!AiSource::SecondEnabled()) {
+				return "no second AI is set up (the player can add one under \"Where the AI comes from\")";
+			}
+			if (!AiSource::Build(1, s, why)) {
+				return "the second AI is not ready: " + why;
+			}
+			auto& c2 = Chat2();
+			static bool ready = false;
+			if (!ready) {
+				ready = true;
+				c2.setTools(ReadOnlyTools());
+				c2.setExecutor(&Exec);
+			}
+			if (c2.busy()) {
+				a_error = true;
+				return "the second AI is still busy";
+			}
+			a_shown = "asked the second AI (" + s.model + ")";
+			c2.clear();
+			s.askBeforeChanges = true;
+			c2.settings() = s;
+			c2.send("The player asked: " + a_request + "\nThe first AI searched: " + (a_searched.empty() ? std::string("(not said)") : a_searched),
+				[] { return SecondPrompt(); });
+			const auto start = std::chrono::steady_clock::now();
+			while (c2.busy()) {
+				std::this_thread::sleep_for(200ms);
+				c2.pollUi();
+				if (Chat().stopping() || std::chrono::steady_clock::now() - start > 10min) {
+					c2.stop();
+				}
+			}
+			c2.pollUi();
+			std::string answer, used;
+			c2.read([&](const std::vector<ai::Message>& a_msgs) {
+				for (const auto& m : a_msgs) {
+					if (m.role == ai::Message::Role::kTool) {
+						used += "  [" + (m.shown.empty() ? m.toolName : m.shown) + "]\n";
+					} else if (m.role == ai::Message::Role::kAssistant && !m.text.empty()) {
+						answer = m.text;  // its last word
+					} else if (m.role == ai::Message::Role::kNote && m.error) {
+						answer += "\n(" + m.text + ")";
+					}
+				}
+			});
+			spdlog::info("Second AI ({}): {}", s.model, answer.substr(0, 400));
+			return "The second AI (" + s.model + ") used:\n" + used + "and answered:\n" + (answer.empty() ? std::string("(nothing)") : answer);
 		}
 
 		std::string Exec(const ai::ToolCall& a_call, std::string& a_shown, bool& a_error)
@@ -446,6 +633,9 @@ namespace Page
 				return Mods::Describe(args.str("name"));
 			}
 
+			if (name == "second_opinion") {
+				return SecondOpinion(args.str("request"), args.str("searched"), a_shown, a_error);
+			}
 			if (name == "mod_check") {
 				a_shown = "checked the mod " + args.str("name");
 				return Mods::Check(args.str("name"));
@@ -569,89 +759,94 @@ namespace Page
 		}
 
 		// ---------------------------------------------------------------- AI source
-		void DrawOwn()
+		void DrawOwn(int a_slot)
 		{
-			if (!g_editLoaded) {
-				g_edit = AiSource::Own();
-				Copy(g_url, sizeof(g_url), g_edit.baseUrl);
-				Copy(g_key, sizeof(g_key), g_edit.apiKey);
-				Copy(g_model, sizeof(g_model), g_edit.model);
-				g_editLoaded = true;
+			auto& e = g_editors[a_slot];
+			im::PushID(a_slot);
+			if (!e.loaded) {
+				e.edit = AiSource::Own(a_slot);
+				Copy(e.url, sizeof(e.url), e.edit.baseUrl);
+				Copy(e.key, sizeof(e.key), e.edit.apiKey);
+				Copy(e.model, sizeof(e.model), e.edit.model);
+				e.loaded = true;
 			}
 			const auto&              presets = ai::Presets();
 			std::vector<const char*> names;
 			for (const auto& p : presets) {
 				names.push_back(p.name);
 			}
-			int preset = g_edit.preset;
+			int preset = e.edit.preset;
 			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
 			if (im::Combo("Engine", &preset, names.data(), static_cast<int>(names.size()))) {
-				g_edit.preset = preset;
+				e.edit.preset = preset;
 				const auto& p = presets[static_cast<std::size_t>(preset)];
-				Copy(g_url, sizeof(g_url), p.baseUrl);
-				Copy(g_model, sizeof(g_model), p.model);
-				std::scoped_lock l(g_modelsLock);
-				g_models.clear();
-				g_modelsNote.clear();
+				Copy(e.url, sizeof(e.url), p.baseUrl);
+				Copy(e.model, sizeof(e.model), p.model);
+				std::scoped_lock l(e.modelsLock);
+				e.models.clear();
+				e.modelsNote.clear();
 			}
-			im::TextDisabled("%s", presets[static_cast<std::size_t>(g_edit.preset)].note);
+			im::TextDisabled("%s", presets[static_cast<std::size_t>(e.edit.preset)].note);
 			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
-			im::InputText("Address", g_url, sizeof(g_url));
+			im::InputText("Address", e.url, sizeof(e.url));
 			Help("The engine's web address. Filled in for you; only change it for \"Other\".");
 			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
-			im::InputText("API key", g_key, sizeof(g_key), im::ImGuiInputTextFlags_Password);
+			im::InputText("API key", e.key, sizeof(e.key), im::ImGuiInputTextFlags_Password);
 			Help("Kept encrypted for your Windows user. Engines on your own PC (Ollama, LM Studio) need none.");
 			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
-			im::InputText("Model", g_model, sizeof(g_model));
+			im::InputText("Model", e.model, sizeof(e.model));
 			im::SameLine();
-			im::BeginDisabled(g_listing);
-			if (im::Button(g_listing ? "Listing..." : "List models")) {
-				g_listing = true;
-				ai::Settings s = g_edit;
-				s.baseUrl = g_url;
-				s.apiKey = g_key;
-				ai::FixApi(s);
-				std::thread([s] {
-					std::string err;
-					auto        list = ai::Chat::ListModels(s, err);
-					std::scoped_lock l(g_modelsLock);
-					g_models = std::move(list);
-					g_modelsNote = err.empty() ? std::to_string(g_models.size()) + " models" : err;
-					g_listing = false;
+			im::BeginDisabled(e.listing);
+			if (im::Button(e.listing ? "Listing..." : "List models")) {
+				e.listing = true;
+				ai::Settings st = e.edit;
+				st.baseUrl = e.url;
+				st.apiKey = e.key;
+				ai::FixApi(st);
+				Editor* ep = &e;
+				std::thread([st, ep] {
+					std::string      err;
+					auto             list = ai::Chat::ListModels(st, err);
+					std::scoped_lock l(ep->modelsLock);
+					ep->models = std::move(list);
+					ep->modelsNote = err.empty() ? std::to_string(ep->models.size()) + " models" : err;
+					ep->listing = false;
 				}).detach();
 			}
 			im::EndDisabled();
 			{
-				std::scoped_lock l(g_modelsLock);
-				if (!g_modelsNote.empty()) {
-					im::TextDisabled("%s", g_modelsNote.c_str());
+				std::scoped_lock l(e.modelsLock);
+				if (!e.modelsNote.empty()) {
+					im::TextDisabled("%s", e.modelsNote.c_str());
 				}
-				if (!g_models.empty()) {
+				if (!e.models.empty()) {
 					std::vector<const char*> m;
 					int                      cur = -1;
-					for (std::size_t i = 0; i < g_models.size(); ++i) {
-						m.push_back(g_models[i].c_str());
-						if (g_models[i] == g_model) {
+					for (std::size_t i = 0; i < e.models.size(); ++i) {
+						m.push_back(e.models[i].c_str());
+						if (e.models[i] == e.model) {
 							cur = static_cast<int>(i);
 						}
 					}
 					im::SetNextItemWidth(im::GetFontSize() * 24.0f);
 					if (im::Combo("Pick a model", &cur, m.data(), static_cast<int>(m.size()), 15) && cur >= 0) {
-						Copy(g_model, sizeof(g_model), g_models[static_cast<std::size_t>(cur)]);
+						Copy(e.model, sizeof(e.model), e.models[static_cast<std::size_t>(cur)]);
 					}
 				}
 			}
 			if (im::Button("Save")) {
-				g_edit.baseUrl = g_url;
-				g_edit.apiKey = g_key;
-				g_edit.model = g_model;
-				AiSource::SetOwn(g_edit);
-				g_edit = AiSource::Own();
+				e.edit.baseUrl = e.url;
+				e.edit.apiKey = e.key;
+				e.edit.model = e.model;
+				AiSource::SetOwn(a_slot, e.edit);
+				e.edit = AiSource::Own(a_slot);
 			}
+			im::PopID();
 		}
 
-		void DrawChim()
+		void DrawChim(int a_slot)
 		{
+			im::PushID(a_slot);
 			im::BeginDisabled(g_findingChim);
 			if (im::Button(g_findingChim ? "Looking for CHIM..." : "Find CHIM")) {
 				g_findingChim = true;
@@ -676,27 +871,51 @@ namespace Page
 				}
 			}
 			const auto list = AiSource::ChimCache();
-			if (list.empty()) {
-				return;
-			}
-			std::vector<std::string> labels;
-			std::vector<const char*> ptrs;
-			int                      cur = -1;
-			const auto               choice = AiSource::ChimChoice();
-			for (std::size_t i = 0; i < list.size(); ++i) {
-				labels.push_back(list[i].label + "  (" + list[i].model + ")");
-				if (list[i].label == choice) {
-					cur = static_cast<int>(i);
+			if (!list.empty()) {
+				std::vector<std::string> labels;
+				std::vector<const char*> ptrs;
+				int                      cur = -1;
+				const auto               choice = AiSource::ChimChoice(a_slot);
+				for (std::size_t i = 0; i < list.size(); ++i) {
+					labels.push_back(list[i].label + "  (" + list[i].model + ")");
+					if (list[i].label == choice) {
+						cur = static_cast<int>(i);
+					}
 				}
+				for (const auto& x : labels) {
+					ptrs.push_back(x.c_str());
+				}
+				im::SetNextItemWidth(im::GetFontSize() * 24.0f);
+				if (im::Combo("CHIM connector", &cur, ptrs.data(), static_cast<int>(ptrs.size())) && cur >= 0) {
+					AiSource::SetChimChoice(a_slot, list[static_cast<std::size_t>(cur)].label);
+				}
+				Help("Pick one that handles tools well (most big models do). CHIM itself is not changed.");
 			}
-			for (const auto& s : labels) {
-				ptrs.push_back(s.c_str());
+			im::PopID();
+		}
+
+		void DrawSlot(int a_slot)
+		{
+			const char* kinds[] = { "ReSaver Plus's AI", "CHIM's AI", "My own settings" };
+			int         kind = static_cast<int>(AiSource::GetKind(a_slot));
+			im::PushID(a_slot + 100);
+			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+			if (im::Combo("Use", &kind, kinds, 3)) {
+				AiSource::SetKind(a_slot, static_cast<AiSource::Kind>(kind));
 			}
-			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
-			if (im::Combo("CHIM connector", &cur, ptrs.data(), static_cast<int>(ptrs.size())) && cur >= 0) {
-				AiSource::SetChimChoice(list[static_cast<std::size_t>(cur)].label);
+			switch (AiSource::GetKind(a_slot)) {
+			case AiSource::Kind::kResaver:
+				im::TextWrapped("%s", "Uses the AI you set up in ReSaver Plus (Tools > Ask the AI > Settings). ReSaver Plus hands it to "
+										"ReSaverHelper when it connects to the game; after that ReSaver Plus can stay closed.");
+				break;
+			case AiSource::Kind::kChim:
+				DrawChim(a_slot);
+				break;
+			case AiSource::Kind::kOwn:
+				DrawOwn(a_slot);
+				break;
 			}
-			Help("Pick one that handles tools well (most big models do). CHIM itself is not changed.");
+			im::PopID();
 		}
 
 		void DrawSource(bool a_ready)
@@ -704,23 +923,69 @@ namespace Page
 			if (!im::CollapsingHeader("Where the AI comes from", a_ready ? 0 : im::ImGuiTreeNodeFlags_DefaultOpen)) {
 				return;
 			}
-			const char* kinds[] = { "ReSaver Plus's AI", "CHIM's AI", "My own settings" };
-			int         kind = static_cast<int>(AiSource::GetKind());
-			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
-			if (im::Combo("Use", &kind, kinds, 3)) {
-				AiSource::SetKind(static_cast<AiSource::Kind>(kind));
+			im::SeparatorText("Main AI");
+			DrawSlot(0);
+			im::SeparatorText("Second AI (optional)");
+			bool second = AiSource::SecondEnabled();
+			if (im::Checkbox("Ask a second AI before saying something is not there", &second)) {
+				AiSource::SetSecondEnabled(second);
 			}
-			switch (AiSource::GetKind()) {
-			case AiSource::Kind::kResaver:
-				im::TextWrapped("%s", "Uses the AI you set up in ReSaver Plus (Tools > Ask the AI > Settings). ReSaver Plus hands it to "
-										"ReSaverHelper when it connects to the game; after that ReSaver Plus can stay closed.");
-				break;
-			case AiSource::Kind::kChim:
-				DrawChim();
-				break;
-			case AiSource::Kind::kOwn:
-				DrawOwn();
-				break;
+			Help("When the main AI finds nothing, it asks this one to search again (it can only look, never change anything). "
+				 "A different engine sometimes finds what the first one missed. It costs a second request only then.");
+			if (second) {
+				DrawSlot(1);
+				ai::Settings s2;
+				std::string  why2;
+				if (AiSource::Build(1, s2, why2)) {
+					im::TextDisabled("%s", ("Second AI: " + AiSource::Describe(1)).c_str());
+				} else {
+					im::TextColored(kYellow, "%s", ("Second AI: " + why2).c_str());
+				}
+			}
+			im::Spacing();
+		}
+
+		void DrawLook()
+		{
+			if (!im::CollapsingHeader("How it looks")) {
+				return;
+			}
+			bool changed = false;
+			changed |= im::ColorEdit3("Background", g_look.bg);
+			changed |= im::ColorEdit3("Text", g_look.text);
+			changed |= im::ColorEdit3("\"You:\" label", g_look.you);
+			changed |= im::ColorEdit3("\"Mora:\" label", g_look.mora);
+			im::SetNextItemWidth(im::GetFontSize() * 12.0f);
+			changed |= im::SliderFloat("Background strength", &g_look.opacity, 0.3f, 1.0f, "%.2f");
+			Help("1.00 = fully solid. Lower lets the game show through.");
+			im::SetNextItemWidth(im::GetFontSize() * 12.0f);
+			changed |= im::SliderFloat("Text size", &g_look.scale, 0.6f, 2.5f, "%.2f");
+			const auto               fonts = Fonts();
+			std::vector<std::string> labels{ "The menu's own font" };
+			int                      cur = 0;
+			for (std::size_t i = 0; i < fonts.size(); ++i) {
+				labels.push_back(fonts[i]);
+				if (Util::Lower(fonts[i]) == Util::Lower(g_look.font)) {
+					cur = static_cast<int>(i) + 1;
+				}
+			}
+			std::vector<const char*> ptrs;
+			for (const auto& l : labels) {
+				ptrs.push_back(l.c_str());
+			}
+			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+			if (im::Combo("Font", &cur, ptrs.data(), static_cast<int>(ptrs.size()))) {
+				g_look.font = cur == 0 ? std::string() : fonts[static_cast<std::size_t>(cur - 1)];
+				changed = true;
+			}
+			Help("More fonts: put a .ttf file in Data\\SKSE\\Plugins\\Fonts (a new MO2 mod folder works) and start the game again: "
+				 "the menu loads fonts when the game starts.");
+			if (im::Button("Back to the standard look")) {
+				g_look = Look{};
+				changed = true;
+			}
+			if (changed) {
+				SaveLook();
 			}
 			im::Spacing();
 		}
@@ -728,15 +993,35 @@ namespace Page
 		void __stdcall Render()
 		{
 			Setup();
+			if (!g_lookLoaded) {
+				LoadLook();
+			}
 			auto& chat = Chat();
 			chat.pollUi();
 
 			ai::Settings settings;
 			std::string  why;
-			const bool   ready = AiSource::Build(settings, why);
+			const bool   ready = AiSource::Build(0, settings, why);
 
-			im::TextDisabled("%s", ready ? AiSource::Describe().c_str() : "");
+			// the whole page on its own background, so the game behind does not make the text hard to read
+			const im::ImVec4 bg = V4(g_look.bg, g_look.opacity);
+			const im::ImVec4 frame(std::min(g_look.bg[0] + 0.12f, 1.0f), std::min(g_look.bg[1] + 0.12f, 1.0f), std::min(g_look.bg[2] + 0.14f, 1.0f), std::max(g_look.opacity, 0.85f));
+			im::PushStyleColor(im::ImGuiCol_ChildBg, bg);
+			im::PushStyleColor(im::ImGuiCol_Text, V4(g_look.text));
+			im::PushStyleColor(im::ImGuiCol_FrameBg, frame);
+			im::BeginChild("##mbbpage", im::ImVec2(0, 0), 0, 0);
+			im::SetWindowFontScale(g_look.scale);
+			// a font of our own, only when the menu really switched to it (so the pop below matches)
+			bool fontPushed = false;
+			if (!g_look.font.empty()) {
+				auto* before = im::GetFont();
+				SKSEMenuFramework::PushFont(g_look.font);
+				fontPushed = im::GetFont() != before;
+			}
+
+			im::TextDisabled("%s", ready ? AiSource::Describe(0).c_str() : "");
 			DrawSource(ready);
+			DrawLook();
 			if (!ready) {
 				im::TextColored(kYellow, "%s", why.c_str());
 			}
@@ -755,6 +1040,7 @@ namespace Page
 			const float inputH = im::GetFontSize() * 4.0f;
 			const float barH = im::GetFrameHeightWithSpacing() * 2.4f;
 			im::BeginChild("##mbbchat", im::ImVec2(0, -(inputH + barH)), im::ImGuiChildFlags_Border, 0);
+			im::SetWindowFontScale(g_look.scale);
 			chat.read([](const std::vector<ai::Message>& a_msgs) {
 				if (a_msgs.empty()) {
 					im::TextDisabled("%s", "Type what you want changed, for example:\n"
@@ -766,13 +1052,13 @@ namespace Page
 				for (const auto& m : a_msgs) {
 					switch (m.role) {
 					case ai::Message::Role::kUser:
-						im::TextColored(kGreen, "%s", "You:");
+						im::TextColored(V4(g_look.you), "%s", "You:");
 						im::TextWrapped("%s", m.text.c_str());
 						im::Spacing();
 						break;
 					case ai::Message::Role::kAssistant:
 						if (!m.text.empty()) {
-							im::TextColored(kBlue, "%s", "Mora:");
+							im::TextColored(V4(g_look.mora), "%s", "Mora:");
 							im::TextWrapped("%s", m.text.c_str());
 							im::Spacing();
 						}
@@ -834,6 +1120,7 @@ namespace Page
 			im::BeginDisabled(!chat.busy());
 			if (im::Button("Stop")) {
 				chat.stop();
+				Chat2().stop();
 			}
 			im::EndDisabled();
 			im::SameLine();
@@ -843,6 +1130,12 @@ namespace Page
 			}
 			im::EndDisabled();
 			Help("Starts over: Mora forgets this conversation.");
+
+			if (fontPushed) {
+				im::PopFont();
+			}
+			im::EndChild();
+			im::PopStyleColor(3);
 
 			// other mods' F1 pages, read or changed for the AI (an invisible strip at the bottom)
 			F1::OnFrame();
