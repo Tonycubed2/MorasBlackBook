@@ -35,11 +35,11 @@ on:
       file_id:
         description: "Nexus File ID of the main file (Files tab -> Advanced -> API -> File ID)"
         required: false
-        default: "FILE_ID_HERE"
+        default: "8547111"
       mod_id:
         description: "Nexus Unique Mod ID (same dialog), so the changelog is attached"
         required: false
-        default: "MOD_ID_HERE"
+        default: "7318624474657"
       display_name:
         description: "File name shown on Nexus"
         required: false
@@ -81,8 +81,8 @@ jobs:
       - name: Check settings
         env:
           HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
-          FILE_ID: ${{ inputs.file_id || 'FILE_ID_HERE' }}
-          MOD_ID: ${{ inputs.mod_id || 'MOD_ID_HERE' }}
+          FILE_ID: ${{ inputs.file_id || '8547111' }}
+          MOD_ID: ${{ inputs.mod_id || '7318624474657' }}
         run: |
           if [ "$HAS_KEY" != "true" ]; then echo "::error::Secret NEXUSMODS_API_KEY is missing in the nexus environment"; exit 1; fi
           if [ -z "$FILE_ID" ]; then echo "::error::No File ID"; exit 1; fi
@@ -144,7 +144,7 @@ jobs:
         if: ${{ steps.cfg.outputs.changelog != '' }}
         env:
           KEY: ${{ secrets.NEXUSMODS_API_KEY }}
-          MOD_ID: ${{ inputs.mod_id || 'MOD_ID_HERE' }}
+          MOD_ID: ${{ inputs.mod_id || '7318624474657' }}
           VERSION: ${{ steps.cfg.outputs.version }}
           TEXT: ${{ steps.log.outputs.text }}
         run: |
@@ -160,12 +160,12 @@ jobs:
         uses: Nexus-Mods/upload-action@main
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
-          file_id: ${{ inputs.file_id || 'FILE_ID_HERE' }}
+          file_id: ${{ inputs.file_id || '8547111' }}
           filename: MorasBlackBook.zip
           display_name: ${{ inputs.display_name || "Mora's Black Book" }}
           description: ${{ steps.desc.outputs.text }}
           version: ${{ steps.cfg.outputs.version }}
-          mod_id: ${{ inputs.mod_id || 'MOD_ID_HERE' }}
+          mod_id: ${{ inputs.mod_id || '7318624474657' }}
           category: main
           allow_mod_manager_download: ${{ inputs.mod_manager || 'true' }}
           primary_mod_manager_download: false
