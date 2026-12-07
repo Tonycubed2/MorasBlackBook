@@ -4,6 +4,7 @@
 #include "AiSource.h"
 #include "F1.h"
 #include "Mcm.h"
+#include "Mods.h"
 #include "Stats.h"
 #include "Util.h"
 
@@ -65,6 +66,10 @@ namespace Page
 				"(synonyms). The first search of a session reads all MCM pages and can take a minute; later ones are fast.\n"
 				"- mcm_list: the mods that have an MCM menu and their pages. mcm_page: the options of one page, each with its index, type, "
 				"text and value (details=true adds slider ranges and menu choices: slower). mcm_set changes one by index.\n"
+				"- mods_search: the INSTALLED MODS themselves: their names (Mod Organizer 2's enabled mods), what their Nexus page says "
+				"they do, the loaded plugins and the files under Data\\SKSE\\Plugins. mod_info: one mod's whole description. Use them "
+				"to learn WHICH mod does what the player wants and HOW (a hotkey, a power, an MCM page), then find that mod's settings "
+				"with mcm_search / mcm_list / f1_list by the mod's name.\n"
 				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
 				"\nHOW TO WORK\n"
 				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
@@ -72,7 +77,10 @@ namespace Page
 				"player's words plus synonyms and related words (for a helmet: helmet, helm, hood, headgear, head, hat, mask). A feature is "
 				"often named differently in the menu (\"Helmet Toggle\", \"Hide headgear\", \"Show head slot\"), and a mod's MCM name "
 				"may not say what it does: open the pages of mods whose name fits (mcm_page). Only after both searches with synonyms "
-				"found nothing say that no installed mod has it, and say what you searched for.\n"
+				"found nothing, also search the installed mods (mods_search, several words) before saying that no installed mod has it; say "
+				"what you searched for. A mod that matches only in passing (a follower option, a compatibility patch, an armor called "
+				"\"Hide Armor\") is not the answer: read its description (mod_info) to be sure. If the right mod is installed but its "
+				"menu was not found, say which mod it is, what its description says about using it, and where its settings should be.\n"
 				"- When a request is unclear or several options could match, ask the player which one (name them).\n"
 				"- Change exactly what was asked, nothing more. Before each change say in one short sentence what you will do; the player "
 				"may have to approve it, and if they do not, do not retry: ask what they want instead.\n"
@@ -162,6 +170,10 @@ namespace Page
 					R"J({"type":"object","properties":{"mod":{"type":"string"},"page":{"type":"string","description":"the page name (\"\" for a menu without pages)"},"details":{"type":"boolean"}},"required":["mod","page"]})J" },
 				{ "mcm_set", "Change one MCM option by its index on the page (from mcm_page).",
 					R"J({"type":"object","properties":{"mod":{"type":"string"},"page":{"type":"string"},"option":{"type":"integer"},"value":{"type":"string","description":"toggle: on/off; slider: a number; menu: one of its choices; color: #RRGGBB; keymap: a DirectInput key code; text option: anything (it is clicked)"},"why":{"type":"string"}},"required":["mod","page","option","value"]})J" },
+				{ "mods_search", "Search the installed mods: Mod Organizer 2's enabled mods (names and Nexus descriptions), loaded plugins, files under Data\\SKSE\\Plugins. Matches any of the words.",
+					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"several words and synonyms, e.g. helmet, headgear, hide helmet, toggle"}},"required":["words"]})J" },
+				{ "mod_info", "The whole Nexus description of one enabled Mod Organizer 2 mod (as mods_search names it).",
+					R"J({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})J" },
 				{ "stats", "The player's stats: base, current, permanent and temporary bonuses, damage, and the standard (start) value.",
 					R"J({"type":"object","properties":{}})J" },
 				{ "stats_set_base", "Set one stat's base value.",
@@ -394,6 +406,30 @@ namespace Page
 					return fail(result);
 				}
 				return result;
+			}
+
+			// ---------------- installed mods
+			if (name == "mods_search") {
+				const auto  words = args.list("words");
+				std::string joined;
+				for (const auto& w : words) {
+					joined += (joined.empty() ? "" : ", ") + w;
+				}
+				a_shown = "searched the installed mods for: " + joined;
+				std::vector<Mods::Hit> hits;
+				std::string            err;
+				if (!Mods::Search(words, hits, err)) {
+					return fail(err);
+				}
+				std::string out = "(" + Mods::Source() + ")\n";
+				for (const auto& h : hits) {
+					out += h.kind + ": " + h.name + (h.snippet.empty() ? "" : "\n    " + h.snippet) + "\n";
+				}
+				return Cut(hits.empty() ? out + "nothing matches" : out);
+			}
+			if (name == "mod_info") {
+				a_shown = "read the description of " + args.str("name");
+				return Mods::Describe(args.str("name"));
 			}
 
 			// ---------------- stats

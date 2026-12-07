@@ -1,0 +1,348 @@
+#include "PCH.h"
+#include "Mods.h"
+
+#include "Util.h"
+
+#include <ShlObj.h>
+
+namespace Mods
+{
+	namespace
+	{
+		struct Mod
+		{
+			std::string name;
+			std::string description;  // plain text
+		};
+
+		std::mutex               g_lock;
+		bool                     g_loaded = false;
+		std::vector<Mod>         g_mods;     // MO2
+		std::vector<std::string> g_plugins;  // loaded plugins
+		std::vector<std::string> g_files;    // Data\SKSE\Plugins
+		std::string              g_source = "not read yet";
+
+		std::string Trim(std::string s) { return Util::Trim(std::move(s)); }
+
+		// MO2 writes paths with forward slashes, sometimes in quotes, and "@ByteArray(...)" around some values
+		std::string IniValue(std::string v)
+		{
+			v = Trim(v);
+			if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+				v = v.substr(1, v.size() - 2);
+			}
+			if (v.rfind("@ByteArray(", 0) == 0 && v.back() == ')') {
+				v = v.substr(11, v.size() - 12);
+			}
+			return v;
+		}
+
+		std::map<std::string, std::string> ReadIni(const std::filesystem::path& a_path)
+		{
+			std::map<std::string, std::string> out;  // "section/key" lowercase -> value
+			std::ifstream                      f(a_path, std::ios::binary);
+			std::string                        section;
+			for (std::string l; std::getline(f, l);) {
+				if (!l.empty() && l.back() == '\r') {
+					l.pop_back();
+				}
+				l = Trim(l);
+				if (l.empty() || l[0] == ';' || l[0] == '#') {
+					continue;
+				}
+				if (l.front() == '[' && l.back() == ']') {
+					section = Util::Lower(l.substr(1, l.size() - 2));
+					continue;
+				}
+				const auto eq = l.find('=');
+				if (eq == std::string::npos) {
+					continue;
+				}
+				out[section + "/" + Util::Lower(Trim(l.substr(0, eq)))] = l.substr(eq + 1);
+			}
+			return out;
+		}
+
+		std::filesystem::path ModulePath(const wchar_t* a_module)
+		{
+			HMODULE m = GetModuleHandleW(a_module);
+			if (!m) {
+				return {};
+			}
+			wchar_t buf[MAX_PATH]{};
+			GetModuleFileNameW(m, buf, MAX_PATH);
+			return std::filesystem::path(buf).parent_path();
+		}
+
+		std::filesystem::path Expand(std::string a_value, const std::filesystem::path& a_base)
+		{
+			a_value = IniValue(a_value);
+			const std::string token = "%BASE_DIR%";
+			if (const auto p = a_value.find(token); p != std::string::npos) {
+				a_value.replace(p, token.size(), a_base.string());
+			}
+			std::filesystem::path p = std::filesystem::path(Util::Wide(a_value));
+			if (p.is_relative()) {
+				p = a_base / p;
+			}
+			return p.lexically_normal();
+		}
+
+		// "Nexus description" as saved by MO2: one line, "\n" escapes, BBCode and a few HTML tags
+		std::string Clean(std::string a_text)
+		{
+			a_text = IniValue(a_text);
+			std::string out;
+			out.reserve(a_text.size());
+			for (std::size_t i = 0; i < a_text.size(); ++i) {
+				const char c = a_text[i];
+				if (c == '\\' && i + 1 < a_text.size()) {
+					const char n = a_text[i + 1];
+					if (n == 'n') {
+						out += ' ';
+						++i;
+						continue;
+					}
+					if (n == '"' || n == '\\') {
+						out += n;
+						++i;
+						continue;
+					}
+				}
+				if (c == '[' || c == '<') {
+					const char close = c == '[' ? ']' : '>';
+					const auto e = a_text.find(close, i);
+					if (e != std::string::npos && e - i < 120) {
+						i = e;
+						out += ' ';
+						continue;
+					}
+				}
+				out += c;
+			}
+			// collapse spaces
+			std::string res;
+			bool        space = false;
+			for (char c : out) {
+				if (std::isspace(static_cast<unsigned char>(c))) {
+					if (!space && !res.empty()) {
+						res += ' ';
+					}
+					space = true;
+				} else {
+					res += c;
+					space = false;
+				}
+			}
+			return res;
+		}
+
+		std::optional<std::filesystem::path> FindMo2Ini(const std::filesystem::path& a_mo2)
+		{
+			if (a_mo2.empty()) {
+				return std::nullopt;
+			}
+			std::error_code ec;
+			if (std::filesystem::exists(a_mo2 / "ModOrganizer.ini", ec)) {
+				return a_mo2 / "ModOrganizer.ini";  // portable install
+			}
+			// instance install: %LOCALAPPDATA%\ModOrganizer\<instance>\ModOrganizer.ini; the one whose base directory is
+			// this MO2 (or holds its profiles) is the running one
+			PWSTR local = nullptr;
+			if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+				return std::nullopt;
+			}
+			const std::filesystem::path root = std::filesystem::path(local) / L"ModOrganizer";
+			CoTaskMemFree(local);
+			std::optional<std::filesystem::path> fallback;
+			for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+				const auto ini = it->path() / "ModOrganizer.ini";
+				if (!std::filesystem::exists(ini, ec)) {
+					continue;
+				}
+				const auto v = ReadIni(ini);
+				const auto base = v.contains("settings/base_directory") ? Expand(v.at("settings/base_directory"), it->path()) : it->path();
+				if (Util::Lower(base.string()) == Util::Lower(a_mo2.lexically_normal().string())) {
+					return ini;
+				}
+				const auto game = v.contains("general/gamename") ? Util::Lower(IniValue(v.at("general/gamename"))) : std::string();
+				if (!fallback && game.find("skyrim") != std::string::npos) {
+					fallback = ini;
+				}
+			}
+			return fallback;
+		}
+
+		void LoadMo2()
+		{
+			const auto mo2 = ModulePath(L"usvfs_x64.dll");
+			if (mo2.empty()) {
+				g_source = "not started from Mod Organizer 2";
+				return;
+			}
+			std::filesystem::path base = mo2, mods = mo2 / "mods", profiles = mo2 / "profiles";
+			std::string           profile;
+			if (const auto ini = FindMo2Ini(mo2)) {
+				const auto v = ReadIni(*ini);
+				base = v.contains("settings/base_directory") ? Expand(v.at("settings/base_directory"), ini->parent_path()) : ini->parent_path();
+				mods = v.contains("settings/mod_directory") ? Expand(v.at("settings/mod_directory"), base) : base / "mods";
+				profiles = v.contains("settings/profiles_directory") ? Expand(v.at("settings/profiles_directory"), base) : base / "profiles";
+				if (v.contains("general/selected_profile")) {
+					profile = IniValue(v.at("general/selected_profile"));
+				}
+				spdlog::info("Mods: MO2 settings from {}", ini->string());
+			}
+			std::error_code ec;
+			if (!std::filesystem::exists(profiles, ec) && std::filesystem::exists(mo2 / "profiles", ec)) {
+				profiles = mo2 / "profiles";
+			}
+			// no profile named: the one MO2 wrote last (it writes the running profile's lists when it starts the game)
+			if (profile.empty() || !std::filesystem::exists(profiles / Util::Wide(profile) / "modlist.txt", ec)) {
+				std::filesystem::file_time_type newest{};
+				for (std::filesystem::directory_iterator it(profiles, ec), end; !ec && it != end; it.increment(ec)) {
+					const auto t = std::filesystem::last_write_time(it->path() / "plugins.txt", ec);
+					if (!ec && t > newest) {
+						newest = t;
+						profile = it->path().filename().string();
+					}
+					ec.clear();
+				}
+			}
+			std::ifstream list(profiles / Util::Wide(profile) / "modlist.txt", std::ios::binary);
+			if (!list) {
+				g_source = "Mod Organizer 2 found, but not its mod list";
+				return;
+			}
+			const bool haveMods = std::filesystem::exists(mods, ec);
+			for (std::string l; std::getline(list, l);) {
+				if (!l.empty() && l.back() == '\r') {
+					l.pop_back();
+				}
+				if (l.size() < 2 || l[0] != '+' || l.ends_with("_separator")) {
+					continue;  // only enabled mods
+				}
+				Mod m;
+				m.name = l.substr(1);
+				if (haveMods) {
+					const auto meta = ReadIni(mods / Util::Wide(m.name) / "meta.ini");
+					if (auto it = meta.find("general/nexusdescription"); it != meta.end()) {
+						m.description = Clean(it->second);
+					}
+				}
+				g_mods.push_back(std::move(m));
+			}
+			g_source = "Mod Organizer 2, profile \"" + profile + "\" (" + std::to_string(g_mods.size()) + " enabled mods" +
+			           (haveMods ? "" : ", mods folder not found: no descriptions") + ")";
+		}
+
+		void LoadGame()
+		{
+			if (auto* dh = RE::TESDataHandler::GetSingleton()) {
+				for (auto* f : dh->files) {
+					if (f && f->GetFilename().size()) {
+						g_plugins.emplace_back(f->GetFilename());
+					}
+				}
+			}
+			std::error_code ec;
+			for (std::filesystem::recursive_directory_iterator it(std::filesystem::path("Data") / "SKSE" / "Plugins",
+					 std::filesystem::directory_options::skip_permission_denied, ec),
+				 end;
+				 !ec && it != end; it.increment(ec)) {
+				if (it.depth() > 2) {
+					it.disable_recursion_pending();
+					continue;
+				}
+				auto rel = std::filesystem::relative(it->path(), std::filesystem::path("Data") / "SKSE" / "Plugins", ec).string();
+				if (!rel.empty()) {
+					g_files.push_back(rel);
+				}
+				if (g_files.size() > 20000) {
+					break;
+				}
+			}
+		}
+
+		void Load()
+		{
+			if (g_loaded) {
+				return;
+			}
+			g_loaded = true;
+			LoadMo2();
+			Util::RunOnMain([] { LoadGame(); });
+			spdlog::info("Mods: {}; {} loaded plugins; {} files under SKSE\\Plugins", g_source, g_plugins.size(), g_files.size());
+		}
+
+		std::string Around(const std::string& a_text, std::size_t a_pos)
+		{
+			const std::size_t from = a_pos > 160 ? a_pos - 160 : 0;
+			std::string       s = a_text.substr(from, 360);
+			return (from ? "..." : "") + s + (from + 360 < a_text.size() ? "..." : "");
+		}
+	}
+
+	bool Search(const std::vector<std::string>& a_words, std::vector<Hit>& a_out, std::string& a_error)
+	{
+		std::scoped_lock l(g_lock);
+		Load();
+		std::vector<std::string> words;
+		for (const auto& w : a_words) {
+			if (auto x = Util::Lower(Trim(w)); !x.empty()) {
+				words.push_back(x);
+			}
+		}
+		if (words.empty()) {
+			a_error = "nothing to search for";
+			return false;
+		}
+		const auto find = [&](const std::string& a_text) -> std::optional<std::size_t> {
+			const auto low = Util::Lower(a_text);
+			for (const auto& w : words) {
+				if (const auto p = low.find(w); p != std::string::npos) {
+					return p;
+				}
+			}
+			return std::nullopt;
+		};
+		a_out.clear();
+		for (const auto& m : g_mods) {
+			if (find(m.name)) {
+				a_out.push_back({ "MO2 mod", m.name, m.description.substr(0, 300) + (m.description.size() > 300 ? "..." : "") });
+			} else if (const auto p = find(m.description)) {
+				a_out.push_back({ "MO2 mod", m.name, Around(m.description, *p) });
+			}
+		}
+		for (const auto& p : g_plugins) {
+			if (find(p)) {
+				a_out.push_back({ "plugin", p, {} });
+			}
+		}
+		for (const auto& f : g_files) {
+			if (find(f)) {
+				a_out.push_back({ "SKSE file", f, {} });
+			}
+		}
+		return true;
+	}
+
+	std::string Describe(const std::string& a_name)
+	{
+		std::scoped_lock l(g_lock);
+		Load();
+		const auto want = Util::Lower(Trim(a_name));
+		for (const auto& m : g_mods) {
+			if (Util::Lower(m.name) == want) {
+				return m.description.empty() ? std::string("(no description saved for this mod)") : m.description.substr(0, 6000);
+			}
+		}
+		return "no enabled mod named \"" + a_name + "\"";
+	}
+
+	std::string Source()
+	{
+		std::scoped_lock l(g_lock);
+		Load();
+		return g_source;
+	}
+}

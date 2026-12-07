@@ -208,6 +208,15 @@ namespace Mcm
 				a_error = "no MCM menus are registered yet (they register a little after a save loads)";
 				return false;
 			}
+			static std::size_t logged = 0;
+			if (logged != a_out.size()) {
+				logged = a_out.size();
+				std::string list;
+				for (const auto& c : a_out) {
+					list += "\n  " + c.name + (c.shown != c.name ? " = " + c.shown : "") + " (" + std::to_string(c.pages.size()) + " pages)";
+				}
+				spdlog::info("MCM: {} menus registered with SkyUI:{}", a_out.size(), list);
+			}
 			return true;
 		}
 
