@@ -1,0 +1,723 @@
+#include "PCH.h"
+#include "Page.h"
+
+#include "AiSource.h"
+#include "F1.h"
+#include "Mcm.h"
+#include "Stats.h"
+#include "Util.h"
+
+#include "core/Json.h"
+#include "gui/Ai.h"
+#include "gui/Net.h"
+
+namespace Page
+{
+	namespace
+	{
+		namespace im = ImGuiMCP;
+		using ess::json::Value;
+
+		const im::ImVec4 kYellow{ 1.0f, 0.85f, 0.35f, 1.0f };
+		const im::ImVec4 kGreen{ 0.55f, 0.9f, 0.55f, 1.0f };
+		const im::ImVec4 kBlue{ 0.6f, 0.8f, 1.0f, 1.0f };
+		const im::ImVec4 kRed{ 1.0f, 0.5f, 0.45f, 1.0f };
+
+		// never deleted: its thread must not be joined while the game shuts down
+		ai::Chat& Chat()
+		{
+			static auto* chat = new ai::Chat();
+			return *chat;
+		}
+
+		char        g_input[4096] = {};
+		std::size_t g_seenRevision = 0;
+
+		// own-settings editor
+		ai::Settings             g_edit;
+		bool                     g_editLoaded = false;
+		char                     g_url[512] = {};
+		char                     g_key[512] = {};
+		char                     g_model[256] = {};
+		std::atomic<bool>        g_listing{ false };
+		std::mutex               g_modelsLock;
+		std::vector<std::string> g_models;
+		std::string              g_modelsNote;
+
+		// CHIM finder
+		std::atomic<bool> g_findingChim{ false };
+		std::mutex        g_chimLock;
+		std::string       g_chimNote;
+
+		// ---------------------------------------------------------------- what the AI is told
+		std::string SystemPrompt()
+		{
+			return
+				"You are Mora's Black Book, an assistant inside Skyrim made by tonycubed2. The player types what they want changed in plain "
+				"English and you do it: settings in MCM menus (SkyUI's Mod Configuration Menu), settings on the F1 menu (SKSE Menu "
+				"Framework pages), and the player's stats. The player talks to you on Mora's Black Book's page of the F1 menu; the game "
+				"is paused while it is open. Most players are not programmers.\n"
+				"\nTOOLS\n"
+				"- f1_list: the F1 menu. Without search or page it lists the pages; with them it lists the options, each with an id, the "
+				"page, where on the page (tab / section), its kind, label, current value, and range or choices. f1_set changes one by id "
+				"(buttons: value \"\" presses them). Ids come from the latest f1_list.\n"
+				"- mcm_list: the mods that have an MCM menu and their pages. mcm_page: the options of one page, each with its index, type, "
+				"text and value (details=true adds slider ranges and menu choices: slower). mcm_set changes one by index.\n"
+				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
+				"\nHOW TO WORK\n"
+				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
+				"- When a request is unclear or several options could match, ask the player which one (name them).\n"
+				"- Change exactly what was asked, nothing more. Before each change say in one short sentence what you will do; the player "
+				"may have to approve it, and if they do not, do not retry: ask what they want instead.\n"
+				"- After a change, say plainly what it was and what it is now.\n"
+				"- Toggles take on/off; sliders a number inside their range; menus and dropdowns one of their choices; colors #RRGGBB; "
+				"MCM key options a DirectInput key code.\n"
+				"- An MCM \"text\" option acts like a button: setting it runs what the mod does when it is clicked.\n"
+				"- Some mods only save F1 changes when their Apply or Save button is pressed: if the page has one, press it after "
+				"changing (say so).\n"
+				"- Resetting stats: say first exactly which stats and to what values (stats shows the \"standard\" value), because skill "
+				"levels and level-up gains are lost. " + Stats::Describe() + "\n"
+				"- If a tool says the F1 menu must stay open on this page, tell the player to keep it open and try again.\n"
+				"- Plain, short language. Plain text, short paragraphs or simple \"- \" lists.\n";
+		}
+
+		// ---------------------------------------------------------------- tools
+		struct Args
+		{
+			Value       v;
+			std::string str(const char* k) const { return v.str(k); }
+			bool        has(const char* k) const { return v.get(k) != nullptr; }
+			double      num(const char* k, double d) const
+			{
+				const auto* x = v.get(k);
+				if (x && x->type == Value::Type::kNumber) {
+					return x->n;
+				}
+				if (x && x->type == Value::Type::kString && !x->s.empty()) {
+					return std::atof(x->s.c_str());
+				}
+				return d;
+			}
+			bool flag(const char* k) const
+			{
+				const auto* x = v.get(k);
+				if (!x) {
+					return false;
+				}
+				if (x->type == Value::Type::kBool) {
+					return x->b;
+				}
+				if (x->type == Value::Type::kString) {
+					return x->s == "true" || x->s == "1";
+				}
+				return x->type == Value::Type::kNumber && x->n != 0;
+			}
+			std::vector<std::string> list(const char* k) const
+			{
+				std::vector<std::string> out;
+				const auto*              x = v.get(k);
+				if (x && x->type == Value::Type::kArray) {
+					for (const auto& e : x->a) {
+						if (e.type == Value::Type::kString) {
+							out.push_back(e.s);
+						}
+					}
+				} else if (x && x->type == Value::Type::kString) {
+					std::string cur;
+					for (char c : x->s + ",") {
+						if (c == ',') {
+							if (!Util::Trim(cur).empty()) {
+								out.push_back(Util::Trim(cur));
+							}
+							cur.clear();
+						} else {
+							cur += c;
+						}
+					}
+				}
+				return out;
+			}
+		};
+
+		std::vector<ai::Tool> Tools()
+		{
+			return {
+				{ "f1_list", "The F1 menu (SKSE Menu Framework). No arguments: the list of pages with how many options each has. "
+							 "With search and/or page: the matching options with their ids.",
+					R"J({"type":"object","properties":{"page":{"type":"string","description":"only pages whose path contains this"},"search":{"type":"string","description":"only options whose label, section or page contains this (not case-sensitive)"}}})J" },
+				{ "f1_set", "Change one F1 option by its id from f1_list (buttons: value \"\" presses it).",
+					R"J({"type":"object","properties":{"id":{"type":"integer"},"value":{"type":"string","description":"on/off, a number, a choice, a text, [1, 2, 3] for several numbers, #RRGGBB"},"why":{"type":"string","description":"one plain sentence for the player: what this changes"}},"required":["id","value"]})J" },
+				{ "mcm_list", "The mods that have an MCM menu, with their pages.",
+					R"J({"type":"object","properties":{"search":{"type":"string","description":"only mods whose name contains this"}}})J" },
+				{ "mcm_page", "The options on one MCM page: index, type, text, value. details=true also gives slider ranges and menu choices (slower).",
+					R"J({"type":"object","properties":{"mod":{"type":"string"},"page":{"type":"string","description":"the page name (\"\" for a menu without pages)"},"details":{"type":"boolean"}},"required":["mod","page"]})J" },
+				{ "mcm_set", "Change one MCM option by its index on the page (from mcm_page).",
+					R"J({"type":"object","properties":{"mod":{"type":"string"},"page":{"type":"string"},"option":{"type":"integer"},"value":{"type":"string","description":"toggle: on/off; slider: a number; menu: one of its choices; color: #RRGGBB; keymap: a DirectInput key code; text option: anything (it is clicked)"},"why":{"type":"string"}},"required":["mod","page","option","value"]})J" },
+				{ "stats", "The player's stats: base, current, permanent and temporary bonuses, damage, and the standard (start) value.",
+					R"J({"type":"object","properties":{}})J" },
+				{ "stats_set_base", "Set one stat's base value.",
+					R"J({"type":"object","properties":{"stat":{"type":"string","description":"a name from stats, e.g. Health, OneHanded"},"value":{"type":"number"},"why":{"type":"string"}},"required":["stat","value"]})J" },
+				{ "stats_clear_bonuses", "Remove lost points (damage) and permanent bonuses or penalties from stats, e.g. a stuck carry weight or speed change.",
+					R"J({"type":"object","properties":{"stats":{"type":"array","items":{"type":"string"},"description":"stat names, or \"skills\", \"attributes\", \"all\""},"why":{"type":"string"}},"required":["stats"]})J" },
+				{ "stats_reset", "Put stats back to their standard (start) value and clear their bonuses and damage.",
+					R"J({"type":"object","properties":{"stats":{"type":"array","items":{"type":"string"},"description":"stat names, or \"skills\", \"attributes\", \"all\""},"why":{"type":"string"}},"required":["stats"]})J" },
+			};
+		}
+
+		bool Contains(const std::string& a_hay, const std::string& a_needle)
+		{
+			return a_needle.empty() || Util::Lower(a_hay).find(Util::Lower(a_needle)) != std::string::npos;
+		}
+
+		std::string Cut(std::string a_s)
+		{
+			if (a_s.size() > 30000) {
+				a_s.resize(30000);
+				a_s += "\n... (cut: search for something narrower)";
+			}
+			return a_s;
+		}
+
+		std::string Exec(const ai::ToolCall& a_call, std::string& a_shown, bool& a_error)
+		{
+			auto fail = [&](std::string m) {
+				a_error = true;
+				return m;
+			};
+			Args args;
+			try {
+				args.v = ess::json::Parse(a_call.args.empty() ? std::string("{}") : a_call.args);
+			} catch (const std::exception& e) {
+				return fail(std::string("the arguments are not valid JSON: ") + e.what());
+			}
+			const auto& name = a_call.name;
+			auto        why = [&](const std::string& a_default) { return args.str("why").empty() ? a_default : args.str("why"); };
+
+			// ---------------- F1
+			if (name == "f1_list") {
+				const auto page = args.str("page"), search = args.str("search");
+				a_shown = "read the F1 menu" + (search.empty() ? std::string() : " for \"" + search + "\"");
+				std::vector<F1::Option> opts;
+				std::string             err;
+				if (!F1::Scan(opts, err)) {
+					return fail(err);
+				}
+				if (page.empty() && search.empty()) {
+					std::map<std::string, int> counts;
+					for (const auto& p : F1::Pages()) {
+						counts[p];
+					}
+					for (const auto& o : opts) {
+						++counts[o.page];
+					}
+					std::string out = "F1 pages (options on each):\n";
+					for (const auto& [p, n] : counts) {
+						out += "- " + p + " (" + std::to_string(n) + ")\n";
+					}
+					return Cut(out);
+				}
+				std::string out;
+				int         shown = 0;
+				for (const auto& o : opts) {
+					if (!Contains(o.page, page)) {
+						continue;
+					}
+					if (!search.empty() && !Contains(o.label, search) && !Contains(o.where, search) && !Contains(o.page, search)) {
+						continue;
+					}
+					out += "[" + std::to_string(o.id) + "] " + o.page + (o.where.empty() ? "" : " > " + o.where) + " | " + o.kind + " \"" + o.label + "\"";
+					if (!o.value.empty()) {
+						out += " = " + o.value;
+					}
+					if (!o.range.empty()) {
+						out += " (" + o.range + ")";
+					}
+					if (!o.items.empty()) {
+						out += " choices: ";
+						for (std::size_t i = 0; i < o.items.size() && i < 40; ++i) {
+							out += (i ? " | " : "") + o.items[i];
+						}
+						if (o.items.size() > 40) {
+							out += " | ...";
+						}
+					}
+					if (!o.settable) {
+						out += " (cannot be changed from here)";
+					}
+					out += "\n";
+					++shown;
+				}
+				return Cut(shown ? out : std::string("nothing matches"));
+			}
+			if (name == "f1_set") {
+				const int  id = static_cast<int>(args.num("id", 0));
+				const auto value = args.str("value");
+				const auto opt = F1::Find(id);
+				if (!opt) {
+					return fail("no option " + std::to_string(id) + " in the last f1_list: list again");
+				}
+				const std::string what = opt->page + " > " + (opt->where.empty() ? "" : opt->where + " > ") + opt->label +
+				                         (opt->kind == "button" ? ": press" : ": " + (opt->value.empty() ? std::string("?") : opt->value) + " -> " + value);
+				a_shown = "F1: " + what;
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				std::string result;
+				if (!F1::Set(id, value, result)) {
+					return fail(result);
+				}
+				return result;
+			}
+
+			// ---------------- MCM
+			if (name == "mcm_list") {
+				a_shown = "listed the MCM menus";
+				std::vector<Mcm::ModInfo> mods;
+				std::string               err;
+				if (!Mcm::Mods(mods, err)) {
+					return fail(err);
+				}
+				std::string out;
+				for (const auto& m : mods) {
+					if (!Contains(m.name, args.str("search"))) {
+						continue;
+					}
+					out += "- " + m.name;
+					if (!m.pages.empty()) {
+						out += ": ";
+						for (std::size_t i = 0; i < m.pages.size(); ++i) {
+							out += (i ? " | " : "") + m.pages[i];
+						}
+					} else {
+						out += " (one page, use page \"\")";
+					}
+					out += "\n";
+				}
+				return Cut(out.empty() ? std::string("nothing matches") : out);
+			}
+			if (name == "mcm_page") {
+				const auto mod = args.str("mod"), page = args.str("page");
+				a_shown = "read MCM " + mod + (page.empty() ? "" : " / " + page);
+				std::vector<Mcm::OptionInfo> opts;
+				std::string                  err;
+				if (!Mcm::ReadPage(mod, page, args.flag("details"), opts, err)) {
+					return fail(err);
+				}
+				std::string out;
+				for (const auto& o : opts) {
+					if (o.type == "header") {
+						out += "-- " + o.text + " --\n";
+						continue;
+					}
+					out += "[" + std::to_string(o.index) + "] " + o.type + " \"" + o.text + "\"";
+					if (!o.value.empty()) {
+						out += " = " + o.value;
+					}
+					if (!o.range.empty()) {
+						out += " (" + o.range + ")";
+					}
+					if (!o.choices.empty()) {
+						out += " choices: ";
+						for (std::size_t i = 0; i < o.choices.size(); ++i) {
+							out += (i ? " | " : "") + o.choices[i];
+						}
+					}
+					if (o.disabled) {
+						out += " (greyed out)";
+					}
+					out += "\n";
+				}
+				return Cut(out.empty() ? std::string("this page has no options") : out);
+			}
+			if (name == "mcm_set") {
+				const auto mod = args.str("mod"), page = args.str("page"), value = args.str("value");
+				const int  option = static_cast<int>(args.num("option", -1));
+				const auto what = "MCM " + mod + (page.empty() ? "" : " / " + page) + ", option " + std::to_string(option) + " -> " + value;
+				a_shown = what;
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				std::string result;
+				if (!Mcm::Set(mod, page, option, value, result)) {
+					return fail(result);
+				}
+				return result;
+			}
+
+			// ---------------- stats
+			if (name == "stats") {
+				a_shown = "read the player's stats";
+				std::vector<Stats::Stat> list;
+				std::string              err;
+				if (!Stats::List(list, err)) {
+					return fail(err);
+				}
+				std::string out = "name: base / current (permanent bonus, temporary bonus, damage) standard\n";
+				for (const auto& s : list) {
+					out += s.name + ": " + Util::Num(s.base) + " / " + Util::Num(s.current) + " (" + Util::Num(s.permanent) + ", " +
+					       Util::Num(s.temporary) + ", " + Util::Num(s.damage) + ") standard " + Util::Num(s.standard) + "\n";
+				}
+				return out;
+			}
+			if (name == "stats_set_base") {
+				const auto  stat = args.str("stat");
+				const float value = static_cast<float>(args.num("value", 0));
+				const auto  what = "set " + stat + " base to " + Util::Num(value);
+				a_shown = what;
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				bool ok = false;
+				auto r = Stats::SetBase(stat, value, ok);
+				a_error = !ok;
+				return r;
+			}
+			if (name == "stats_clear_bonuses" || name == "stats_reset") {
+				const auto  stats = args.list("stats");
+				std::string names;
+				for (const auto& s : stats) {
+					names += (names.empty() ? "" : ", ") + s;
+				}
+				if (stats.empty()) {
+					return fail("name the stats");
+				}
+				const bool reset = name == "stats_reset";
+				const auto what = std::string(reset ? "reset to standard: " : "clear bonuses and damage: ") + names;
+				a_shown = what;
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				bool ok = false;
+				auto r = reset ? Stats::ResetToStandard(stats, ok) : Stats::ClearModifiers(stats, ok);
+				a_error = !ok;
+				return r;
+			}
+
+			return fail("no tool " + name + " here");
+		}
+
+		void Setup()
+		{
+			static bool done = false;
+			if (done) {
+				return;
+			}
+			done = true;
+			if (const auto d = SKSE::log::log_directory()) {
+				ai::SetLogFile(*d / "MorasBlackBook AI.log");
+			}
+			Chat().setTools(Tools());
+			Chat().setExecutor(&Exec);
+		}
+
+		void Help(const char* a_text)
+		{
+			if (im::IsItemHovered(im::ImGuiHoveredFlags_AllowWhenDisabled)) {
+				im::BeginTooltip();
+				im::PushTextWrapPos(im::GetFontSize() * 30.0f);
+				im::TextUnformatted(a_text);
+				im::PopTextWrapPos();
+				im::EndTooltip();
+			}
+		}
+
+		void Copy(char* a_dst, std::size_t a_size, const std::string& a_src)
+		{
+			const auto n = std::min(a_size - 1, a_src.size());
+			std::memcpy(a_dst, a_src.data(), n);
+			a_dst[n] = '\0';
+		}
+
+		// ---------------------------------------------------------------- AI source
+		void DrawOwn()
+		{
+			if (!g_editLoaded) {
+				g_edit = AiSource::Own();
+				Copy(g_url, sizeof(g_url), g_edit.baseUrl);
+				Copy(g_key, sizeof(g_key), g_edit.apiKey);
+				Copy(g_model, sizeof(g_model), g_edit.model);
+				g_editLoaded = true;
+			}
+			const auto&              presets = ai::Presets();
+			std::vector<const char*> names;
+			for (const auto& p : presets) {
+				names.push_back(p.name);
+			}
+			int preset = g_edit.preset;
+			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+			if (im::Combo("Engine", &preset, names.data(), static_cast<int>(names.size()))) {
+				g_edit.preset = preset;
+				const auto& p = presets[static_cast<std::size_t>(preset)];
+				Copy(g_url, sizeof(g_url), p.baseUrl);
+				Copy(g_model, sizeof(g_model), p.model);
+				std::scoped_lock l(g_modelsLock);
+				g_models.clear();
+				g_modelsNote.clear();
+			}
+			im::TextDisabled("%s", presets[static_cast<std::size_t>(g_edit.preset)].note);
+			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
+			im::InputText("Address", g_url, sizeof(g_url));
+			Help("The engine's web address. Filled in for you; only change it for \"Other\".");
+			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
+			im::InputText("API key", g_key, sizeof(g_key), im::ImGuiInputTextFlags_Password);
+			Help("Kept encrypted for your Windows user. Engines on your own PC (Ollama, LM Studio) need none.");
+			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+			im::InputText("Model", g_model, sizeof(g_model));
+			im::SameLine();
+			im::BeginDisabled(g_listing);
+			if (im::Button(g_listing ? "Listing..." : "List models")) {
+				g_listing = true;
+				ai::Settings s = g_edit;
+				s.baseUrl = g_url;
+				s.apiKey = g_key;
+				ai::FixApi(s);
+				std::thread([s] {
+					std::string err;
+					auto        list = ai::Chat::ListModels(s, err);
+					std::scoped_lock l(g_modelsLock);
+					g_models = std::move(list);
+					g_modelsNote = err.empty() ? std::to_string(g_models.size()) + " models" : err;
+					g_listing = false;
+				}).detach();
+			}
+			im::EndDisabled();
+			{
+				std::scoped_lock l(g_modelsLock);
+				if (!g_modelsNote.empty()) {
+					im::TextDisabled("%s", g_modelsNote.c_str());
+				}
+				if (!g_models.empty()) {
+					std::vector<const char*> m;
+					int                      cur = -1;
+					for (std::size_t i = 0; i < g_models.size(); ++i) {
+						m.push_back(g_models[i].c_str());
+						if (g_models[i] == g_model) {
+							cur = static_cast<int>(i);
+						}
+					}
+					im::SetNextItemWidth(im::GetFontSize() * 24.0f);
+					if (im::Combo("Pick a model", &cur, m.data(), static_cast<int>(m.size()), 15) && cur >= 0) {
+						Copy(g_model, sizeof(g_model), g_models[static_cast<std::size_t>(cur)]);
+					}
+				}
+			}
+			if (im::Button("Save")) {
+				g_edit.baseUrl = g_url;
+				g_edit.apiKey = g_key;
+				g_edit.model = g_model;
+				AiSource::SetOwn(g_edit);
+				g_edit = AiSource::Own();
+			}
+		}
+
+		void DrawChim()
+		{
+			im::BeginDisabled(g_findingChim);
+			if (im::Button(g_findingChim ? "Looking for CHIM..." : "Find CHIM")) {
+				g_findingChim = true;
+				std::thread([] {
+					std::vector<AiSource::ChimConnector> list;
+					std::string                          why;
+					const bool                           ok = AiSource::FindChim(list, why);
+					AiSource::SetChimCache(std::move(list));
+					{
+						std::scoped_lock l(g_chimLock);
+						g_chimNote = ok ? std::string() : why;
+					}
+					g_findingChim = false;
+				}).detach();
+			}
+			im::EndDisabled();
+			Help("Reads the AI connectors set up in CHIM (from its DwemerDistro system in WSL). Takes a few seconds.");
+			{
+				std::scoped_lock l(g_chimLock);
+				if (!g_chimNote.empty()) {
+					im::TextColored(kRed, "%s", g_chimNote.c_str());
+				}
+			}
+			const auto list = AiSource::ChimCache();
+			if (list.empty()) {
+				return;
+			}
+			std::vector<std::string> labels;
+			std::vector<const char*> ptrs;
+			int                      cur = -1;
+			const auto               choice = AiSource::ChimChoice();
+			for (std::size_t i = 0; i < list.size(); ++i) {
+				labels.push_back(list[i].label + "  (" + list[i].model + ")");
+				if (list[i].label == choice) {
+					cur = static_cast<int>(i);
+				}
+			}
+			for (const auto& s : labels) {
+				ptrs.push_back(s.c_str());
+			}
+			im::SetNextItemWidth(im::GetFontSize() * 24.0f);
+			if (im::Combo("CHIM connector", &cur, ptrs.data(), static_cast<int>(ptrs.size())) && cur >= 0) {
+				AiSource::SetChimChoice(list[static_cast<std::size_t>(cur)].label);
+			}
+			Help("Pick one that handles tools well (most big models do). CHIM itself is not changed.");
+		}
+
+		void DrawSource(bool a_ready)
+		{
+			if (!im::CollapsingHeader("Where the AI comes from", a_ready ? 0 : im::ImGuiTreeNodeFlags_DefaultOpen)) {
+				return;
+			}
+			const char* kinds[] = { "ReSaver Plus's AI", "CHIM's AI", "My own settings" };
+			int         kind = static_cast<int>(AiSource::GetKind());
+			im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+			if (im::Combo("Use", &kind, kinds, 3)) {
+				AiSource::SetKind(static_cast<AiSource::Kind>(kind));
+			}
+			switch (AiSource::GetKind()) {
+			case AiSource::Kind::kResaver:
+				im::TextWrapped("%s", "Uses the AI you set up in ReSaver Plus (Tools > Ask the AI > Settings). ReSaver Plus hands it to "
+										"ReSaverHelper when it connects to the game; after that ReSaver Plus can stay closed.");
+				break;
+			case AiSource::Kind::kChim:
+				DrawChim();
+				break;
+			case AiSource::Kind::kOwn:
+				DrawOwn();
+				break;
+			}
+			im::Spacing();
+		}
+
+		void __stdcall Render()
+		{
+			Setup();
+			auto& chat = Chat();
+			chat.pollUi();
+
+			ai::Settings settings;
+			std::string  why;
+			const bool   ready = AiSource::Build(settings, why);
+
+			im::TextDisabled("%s", ready ? AiSource::Describe().c_str() : "");
+			DrawSource(ready);
+			if (!ready) {
+				im::TextColored(kYellow, "%s", why.c_str());
+			}
+			if (!F1::Ready()) {
+				im::TextColored(kRed, "%s", ("F1 options cannot be read: " + F1::Status()).c_str());
+			}
+
+			bool ask = AiSource::AskBeforeChanges();
+			if (im::Checkbox("Ask me before every change", &ask)) {
+				AiSource::SetAskBeforeChanges(ask);
+			}
+			Help("On: every change waits for your OK below the chat. Reading never asks.");
+			im::Separator();
+
+			// the conversation
+			const float inputH = im::GetFontSize() * 4.0f;
+			const float barH = im::GetFrameHeightWithSpacing() * 2.4f;
+			im::BeginChild("##mbbchat", im::ImVec2(0, -(inputH + barH)), im::ImGuiChildFlags_Border, 0);
+			chat.read([](const std::vector<ai::Message>& a_msgs) {
+				if (a_msgs.empty()) {
+					im::TextDisabled("%s", "Type what you want changed, for example:\n"
+											"  \"Turn off the camera shake in the F1 menu.\"\n"
+											"  \"Set SkyUI's item list font to small.\"\n"
+											"  \"My carry weight is stuck at 50, fix it.\"\n"
+											"  \"Reset my skills to the start values.\"");
+				}
+				for (const auto& m : a_msgs) {
+					switch (m.role) {
+					case ai::Message::Role::kUser:
+						im::TextColored(kGreen, "%s", "You:");
+						im::TextWrapped("%s", m.text.c_str());
+						im::Spacing();
+						break;
+					case ai::Message::Role::kAssistant:
+						if (!m.text.empty()) {
+							im::TextColored(kBlue, "%s", "Mora:");
+							im::TextWrapped("%s", m.text.c_str());
+							im::Spacing();
+						}
+						break;
+					case ai::Message::Role::kTool:
+						if (m.error) {
+							im::TextColored(kRed, "%s", ("  [" + (m.shown.empty() ? m.toolName : m.shown) + "]  failed").c_str());
+						} else {
+							im::TextDisabled("%s", ("  [" + (m.shown.empty() ? m.toolName : m.shown) + "]").c_str());
+						}
+						break;
+					case ai::Message::Role::kNote:
+						im::TextColored(m.error ? kRed : kYellow, "%s", m.text.c_str());
+						break;
+					}
+				}
+			});
+			if (chat.revision() != g_seenRevision) {
+				g_seenRevision = chat.revision();
+				im::SetScrollHereY(1.0f);
+			}
+			im::EndChild();
+
+			// a change waiting for the OK
+			const auto ap = chat.approval();
+			if (ap.pending) {
+				im::TextColored(kYellow, "%s", ("Mora wants to: " + ap.what).c_str());
+				Help(ap.command.c_str());
+				if (im::Button("Apply")) {
+					chat.answer(1);
+				}
+				im::SameLine();
+				if (im::Button("Don't")) {
+					chat.answer(0);
+				}
+				im::SameLine();
+				if (im::Button("Apply all changes in this chat")) {
+					chat.answer(2);
+				}
+			} else if (chat.busy()) {
+				im::TextColored(kYellow, "%s", chat.status().empty() ? "Working..." : chat.status().c_str());
+			} else {
+				im::TextDisabled("%s", " ");
+			}
+
+			// the request
+			im::InputTextMultiline("##mbbinput", g_input, sizeof(g_input), im::ImVec2(-1, inputH), 0);
+			const bool canSend = ready && !chat.busy() && g_input[0] != '\0';
+			im::BeginDisabled(!canSend);
+			if (im::Button("Send")) {
+				std::string text = g_input;
+				g_input[0] = '\0';
+				settings.askBeforeChanges = AiSource::AskBeforeChanges();
+				chat.settings() = settings;
+				chat.send(text, [] { return SystemPrompt(); });
+			}
+			im::EndDisabled();
+			im::SameLine();
+			im::BeginDisabled(!chat.busy());
+			if (im::Button("Stop")) {
+				chat.stop();
+			}
+			im::EndDisabled();
+			im::SameLine();
+			im::BeginDisabled(chat.busy());
+			if (im::Button("New chat")) {
+				chat.clear();
+			}
+			im::EndDisabled();
+			Help("Starts over: Mora forgets this conversation.");
+
+			// other mods' F1 pages, read or changed for the AI (an invisible strip at the bottom)
+			F1::OnFrame();
+		}
+	}
+
+	void Register()
+	{
+		if (!GetModuleHandleW(L"SKSEMenuFramework.dll")) {
+			spdlog::warn("Page: SKSE Menu Framework is not loaded: no F1 page");
+			return;
+		}
+		F1::SetOwnPage(&Render);
+		SKSEMenuFramework::SetSection("Mora's Black Book");
+		SKSEMenuFramework::AddSectionItem("Chat", Render);
+		spdlog::info("Page: added to the F1 menu");
+	}
+}

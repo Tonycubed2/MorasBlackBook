@@ -1,0 +1,33 @@
+#pragma once
+
+// MCM menus (SkyUI): every mod's MCM is a Papyrus script (SKI_ConfigBase) that SkyUI's config manager drives while
+// the Journal menu is open. Mora's Black Book drives it the same way: OpenConfig, SetPage (the mod's OnPageReset
+// fills the option buffers), then reads _optionFlagsBuf / _textBuf / _strValueBuf / _numValueBuf, and changes an
+// option through the same calls the menu makes (SelectOption, RequestSliderDialogData + SetSliderValue,
+// RequestMenuDialogData + SetMenuIndex, RequestColorDialogData + SetColorValue, RemapKey), then CloseConfig.
+namespace Mcm
+{
+	struct ModInfo
+	{
+		std::string              name;
+		std::vector<std::string> pages;
+	};
+
+	struct OptionInfo
+	{
+		int                      index = 0;  // the option's place on the page (what mcm_set takes)
+		std::string              type;       // header, text, toggle, slider, menu, color, keymap
+		std::string              text;
+		std::string              value;
+		std::string              range;      // sliders, with details
+		std::vector<std::string> choices;    // menus, with details
+		bool                     disabled = false;
+	};
+
+	bool Mods(std::vector<ModInfo>& a_out, std::string& a_error);
+	bool ReadPage(const std::string& a_mod, const std::string& a_page, bool a_details, std::vector<OptionInfo>& a_out, std::string& a_error);
+	bool Set(const std::string& a_mod, const std::string& a_page, int a_option, const std::string& a_value, std::string& a_result);
+
+	// SKSE Papyrus registration: UI.InvokeStringA, to see the choices an MCM menu option offers
+	bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm);
+}

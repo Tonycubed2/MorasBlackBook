@@ -1,0 +1,650 @@
+#include "PCH.h"
+#include "Mcm.h"
+
+#include "Util.h"
+
+#ifdef GetObject
+#	undef GetObject  // windows.h: GetObjectW, which hides Variable::GetObject
+#endif
+
+namespace Mcm
+{
+	namespace
+	{
+		using Obj = RE::BSTSmartPointer<RE::BSScript::Object>;
+		using VM = RE::BSScript::Internal::VirtualMachine;
+
+		constexpr int kTypeEmpty = 0, kTypeHeader = 1, kTypeText = 2, kTypeToggle = 3, kTypeSlider = 4, kTypeMenu = 5,
+					  kTypeColor = 6, kTypeKeymap = 7;
+		constexpr int kFlagDisabled = 0x01, kFlagHidden = 0x02;
+
+		const char* TypeName(int a_t)
+		{
+			switch (a_t) {
+			case kTypeHeader: return "header";
+			case kTypeText: return "text";
+			case kTypeToggle: return "toggle";
+			case kTypeSlider: return "slider";
+			case kTypeMenu: return "menu";
+			case kTypeColor: return "color";
+			case kTypeKeymap: return "keymap";
+			default: return "empty";
+			}
+		}
+
+		// ---------------------------------------------------------------- calling Papyrus and waiting for it
+		class Waiter : public RE::BSScript::IStackCallbackFunctor
+		{
+		public:
+			explicit Waiter(std::shared_ptr<std::promise<void>> a_p) :
+				_p(std::move(a_p)) {}
+			void operator()(RE::BSScript::Variable) override
+			{
+				try {
+					_p->set_value();
+				} catch (...) {
+				}
+			}
+			void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+
+		private:
+			std::shared_ptr<std::promise<void>> _p;
+		};
+
+		// a_args is handed to the game (it takes it over); false: did not finish in time (a script waiting on a message box...)
+		bool Call(const Obj& a_obj, const char* a_fn, RE::BSScript::IFunctionArguments* a_args, std::string& a_error,
+			std::chrono::seconds a_timeout = 15s)
+		{
+			auto prom = std::make_shared<std::promise<void>>();
+			auto fut = prom->get_future();
+			auto task = SKSE::GetTaskInterface();
+			if (!task) {
+				a_error = "SKSE task interface unavailable";
+				return false;
+			}
+			std::string fn = a_fn;
+			task->AddTask([a_obj, fn, a_args, prom]() {
+				auto* vm = VM::GetSingleton();
+				Obj   obj = a_obj;
+				RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb{ new Waiter(prom) };
+				if (!vm || !vm->DispatchMethodCall(obj, fn.c_str(), a_args, cb)) {
+					spdlog::warn("MCM: could not call {}", fn);
+					try {
+						prom->set_value();
+					} catch (...) {
+					}
+				}
+			});
+			if (fut.wait_for(a_timeout) != std::future_status::ready) {
+				a_error = std::string("the mod's script did not finish ") + a_fn + " in time (it may be waiting for a message box)";
+				return false;
+			}
+			return true;
+		}
+
+		// ---------------------------------------------------------------- reading script variables
+		std::vector<std::string> StringArray(const RE::BSScript::Variable* a_v)
+		{
+			std::vector<std::string> out;
+			if (!a_v || !a_v->IsArray()) {
+				return out;
+			}
+			auto arr = a_v->GetArray();
+			if (!arr) {
+				return out;
+			}
+			for (std::uint32_t i = 0; i < arr->size(); ++i) {
+				const auto& e = (*arr)[i];
+				out.emplace_back(e.IsString() ? std::string(e.GetString()) : std::string());
+			}
+			return out;
+		}
+		std::vector<double> NumberArray(const RE::BSScript::Variable* a_v, bool a_int)
+		{
+			std::vector<double> out;
+			if (!a_v || !a_v->IsArray()) {
+				return out;
+			}
+			auto arr = a_v->GetArray();
+			if (!arr) {
+				return out;
+			}
+			for (std::uint32_t i = 0; i < arr->size(); ++i) {
+				const auto& e = (*arr)[i];
+				out.push_back(a_int ? static_cast<double>(e.GetSInt()) : static_cast<double>(e.GetFloat()));
+			}
+			return out;
+		}
+
+		// ---------------------------------------------------------------- SkyUI's config manager
+		std::mutex g_lock;  // one MCM job at a time
+		Obj        g_manager;
+
+		bool Manager(Obj& a_out, std::string& a_error)
+		{
+			if (g_manager) {
+				a_out = g_manager;
+				return true;
+			}
+			Obj found;
+			Util::RunOnMain([&found] {
+				auto* vm = VM::GetSingleton();
+				auto* dh = RE::TESDataHandler::GetSingleton();
+				if (!vm || !dh) {
+					return;
+				}
+				auto* policy = vm->GetObjectHandlePolicy();
+				if (!policy) {
+					return;
+				}
+				for (auto* q : dh->GetFormArray<RE::TESQuest>()) {
+					if (!q) {
+						continue;
+					}
+					const auto h = policy->GetHandleForObject(RE::FormType::Quest, q);
+					Obj        o;
+					if (vm->FindBoundObject(h, "SKI_ConfigManager", o) && o) {
+						found = o;
+						return;
+					}
+				}
+			});
+			if (!found) {
+				a_error = "SkyUI's MCM manager was not found (is SkyUI installed and a save loaded?)";
+				return false;
+			}
+			g_manager = found;
+			a_out = found;
+			return true;
+		}
+
+		struct Config
+		{
+			std::string              name;
+			Obj                      obj;
+			std::vector<std::string> pages;
+		};
+
+		bool Configs(std::vector<Config>& a_out, std::string& a_error)
+		{
+			Obj mgr;
+			if (!Manager(mgr, a_error)) {
+				return false;
+			}
+			a_out.clear();
+			Util::RunOnMain([&] {
+				const auto names = StringArray(mgr->GetVariable("_modNames"));
+				const auto* cfgs = mgr->GetVariable("_modConfigs");
+				if (!cfgs || !cfgs->IsArray()) {
+					return;
+				}
+				auto arr = cfgs->GetArray();
+				for (std::uint32_t i = 0; arr && i < arr->size(); ++i) {
+					const auto& e = (*arr)[i];
+					if (!e.IsObject()) {
+						continue;
+					}
+					auto o = e.GetObject();
+					if (!o) {
+						continue;
+					}
+					Config c;
+					c.obj = o;
+					c.name = i < names.size() ? names[i] : std::string();
+					if (c.name.empty()) {
+						continue;
+					}
+					c.pages = StringArray(o->GetProperty("Pages"));
+					a_out.push_back(std::move(c));
+				}
+			});
+			if (a_out.empty()) {
+				a_error = "no MCM menus are registered yet (they register a little after a save loads)";
+				return false;
+			}
+			return true;
+		}
+
+		bool FindConfig(const std::string& a_mod, Config& a_out, std::string& a_error)
+		{
+			std::vector<Config> all;
+			if (!Configs(all, a_error)) {
+				return false;
+			}
+			const auto           want = Util::Lower(Util::Trim(a_mod));
+			std::vector<Config*> partial;
+			for (auto& c : all) {
+				if (Util::Lower(c.name) == want) {
+					a_out = c;
+					return true;
+				}
+				if (Util::Lower(c.name).find(want) != std::string::npos) {
+					partial.push_back(&c);
+				}
+			}
+			if (partial.size() == 1) {
+				a_out = *partial.front();
+				return true;
+			}
+			a_error = partial.empty() ? "no MCM named \"" + a_mod + "\"" : "more than one MCM matches \"" + a_mod + "\": use the exact name";
+			return false;
+		}
+
+		bool PageIndex(const Config& a_c, const std::string& a_page, std::string& a_name, int& a_index, std::string& a_error)
+		{
+			if (a_c.pages.empty() || a_page.empty()) {
+				a_name.clear();
+				a_index = -1;
+				if (!a_c.pages.empty() && a_page.empty()) {
+					a_error = a_c.name + " has pages: name one";
+					return false;
+				}
+				return true;
+			}
+			const auto want = Util::Lower(Util::Trim(a_page));
+			for (std::size_t i = 0; i < a_c.pages.size(); ++i) {
+				if (Util::Lower(a_c.pages[i]) == want) {
+					a_name = a_c.pages[i];
+					a_index = static_cast<int>(i);
+					return true;
+				}
+			}
+			for (std::size_t i = 0; i < a_c.pages.size(); ++i) {
+				if (Util::Lower(a_c.pages[i]).find(want) != std::string::npos) {
+					a_name = a_c.pages[i];
+					a_index = static_cast<int>(i);
+					return true;
+				}
+			}
+			a_error = a_c.name + " has no page \"" + a_page + "\"";
+			return false;
+		}
+
+		struct Buffers
+		{
+			std::vector<double>      flags;
+			std::vector<std::string> text, str, state;
+			std::vector<double>      num;
+		};
+		Buffers ReadBuffers(const Obj& a_o)
+		{
+			Buffers b;
+			Util::RunOnMain([&] {
+				b.flags = NumberArray(a_o->GetVariable("_optionFlagsBuf"), true);
+				b.text = StringArray(a_o->GetVariable("_textBuf"));
+				b.str = StringArray(a_o->GetVariable("_strValueBuf"));
+				b.num = NumberArray(a_o->GetVariable("_numValueBuf"), false);
+			});
+			return b;
+		}
+
+		std::string Hex(int a_c)
+		{
+			char b[16];
+			std::snprintf(b, sizeof(b), "#%06X", a_c & 0xFFFFFF);
+			return b;
+		}
+
+		std::string ValueText(int a_type, const std::string& a_str, double a_num)
+		{
+			switch (a_type) {
+			case kTypeToggle: return a_num != 0 ? "on" : "off";
+			case kTypeText: return a_str;
+			case kTypeSlider: {
+				// the string is the display format, e.g. "{1} sec" or "{0}%"
+				std::string f = a_str.empty() ? "{0}" : a_str;
+				const auto  b = f.find('{');
+				const auto  e = f.find('}', b == std::string::npos ? 0 : b);
+				if (b != std::string::npos && e != std::string::npos) {
+					int  decimals = std::atoi(f.substr(b + 1, e - b - 1).c_str());
+					char num[64];
+					std::snprintf(num, sizeof(num), "%.*f", std::clamp(decimals, 0, 6), a_num);
+					f = f.substr(0, b) + num + f.substr(e + 1);
+					return f;
+				}
+				return Util::Num(a_num);
+			}
+			case kTypeMenu: return a_str;
+			case kTypeColor: return Hex(static_cast<int>(a_num));
+			case kTypeKeymap: return static_cast<int>(a_num) < 0 ? std::string("(none)") : "key code " + std::to_string(static_cast<int>(a_num));
+			default: return {};
+			}
+		}
+
+		// ---------------------------------------------------------------- the choices of a menu option
+		std::atomic<bool>        g_capture{ false };
+		std::mutex               g_capLock;
+		std::vector<std::string> g_captured;
+
+		void InvokeStringA(RE::StaticFunctionTag*, RE::BSFixedString a_menu, RE::BSFixedString a_target, std::vector<RE::BSFixedString> a_args)
+		{
+			const std::string menu = a_menu.c_str() ? a_menu.c_str() : "";
+			const std::string target = a_target.c_str() ? a_target.c_str() : "";
+			if (g_capture && menu == "Journal Menu" && target.ends_with(".setMenuDialogOptions")) {
+				std::scoped_lock l(g_capLock);
+				g_captured.clear();
+				for (const auto& s : a_args) {
+					g_captured.emplace_back(s.c_str() ? s.c_str() : "");
+				}
+				return;
+			}
+			// everything else: what SKSE's own UI.InvokeStringA does (queued for the UI thread)
+			if (menu.empty() || target.empty()) {
+				return;
+			}
+			std::vector<std::string> args;
+			args.reserve(a_args.size());
+			for (const auto& s : a_args) {
+				args.emplace_back(s.c_str() ? s.c_str() : "");
+			}
+			auto task = SKSE::GetTaskInterface();
+			if (!task) {
+				return;
+			}
+			task->AddUITask([menu, target, args = std::move(args)]() {
+				auto* ui = RE::UI::GetSingleton();
+				if (!ui) {
+					return;
+				}
+				auto view = ui->GetMovieView(menu);
+				if (!view) {
+					return;
+				}
+				std::vector<RE::GFxValue> values(args.size());
+				for (std::size_t i = 0; i < args.size(); ++i) {
+					values[i].SetString(args[i].c_str());
+				}
+				view->Invoke(target.c_str(), nullptr, values.data(), static_cast<std::uint32_t>(values.size()));
+			});
+		}
+
+		struct Session
+		{
+			Config      cfg;
+			std::string page;
+			int         pageIndex = -1;
+			Buffers     buf;
+		};
+
+		// opens the mod's MCM and its page (as the Journal menu does)
+		bool Open(Session& s, std::string& a_error)
+		{
+			if (!Call(s.cfg.obj, "OpenConfig", RE::MakeFunctionArguments(), a_error)) {
+				return false;
+			}
+			if (s.pageIndex >= 0) {
+				if (!Call(s.cfg.obj, "SetPage", RE::MakeFunctionArguments(RE::BSFixedString(s.page), static_cast<std::int32_t>(s.pageIndex)), a_error)) {
+					return false;
+				}
+			}
+			s.buf = ReadBuffers(s.cfg.obj);
+			return true;
+		}
+		void Close(Session& s)
+		{
+			std::string ignore;
+			Call(s.cfg.obj, "CloseConfig", RE::MakeFunctionArguments(), ignore);
+		}
+
+		int TypeAt(const Buffers& b, int i) { return i < static_cast<int>(b.flags.size()) ? static_cast<int>(b.flags[static_cast<std::size_t>(i)]) % 0x100 : 0; }
+		int FlagsAt(const Buffers& b, int i) { return i < static_cast<int>(b.flags.size()) ? static_cast<int>(b.flags[static_cast<std::size_t>(i)]) / 0x100 : 0; }
+		std::string At(const std::vector<std::string>& v, int i) { return i < static_cast<int>(v.size()) ? v[static_cast<std::size_t>(i)] : std::string(); }
+		double At(const std::vector<double>& v, int i) { return i < static_cast<int>(v.size()) ? v[static_cast<std::size_t>(i)] : 0.0; }
+
+		bool MenuChoices(Session& s, int a_i, std::vector<std::string>& a_out, int& a_current, std::string& a_error)
+		{
+			{
+				std::scoped_lock l(g_capLock);
+				g_captured.clear();
+			}
+			g_capture = true;
+			const bool ok = Call(s.cfg.obj, "RequestMenuDialogData", RE::MakeFunctionArguments(static_cast<std::int32_t>(a_i)), a_error);
+			g_capture = false;
+			if (!ok) {
+				return false;
+			}
+			{
+				std::scoped_lock l(g_capLock);
+				a_out = g_captured;
+			}
+			std::vector<double> params;
+			Util::RunOnMain([&] { params = NumberArray(s.cfg.obj->GetVariable("_menuParams"), true); });
+			a_current = params.empty() ? -1 : static_cast<int>(params[0]);
+			return true;
+		}
+
+		bool SliderParams(Session& s, int a_i, std::vector<double>& a_out, std::string& a_error)
+		{
+			if (!Call(s.cfg.obj, "RequestSliderDialogData", RE::MakeFunctionArguments(static_cast<std::int32_t>(a_i)), a_error)) {
+				return false;
+			}
+			Util::RunOnMain([&] { a_out = NumberArray(s.cfg.obj->GetVariable("_sliderParams"), false); });
+			return true;  // start, default, min, max, interval
+		}
+
+		bool Prepare(const std::string& a_mod, const std::string& a_page, Session& s, std::string& a_error)
+		{
+			if (!FindConfig(a_mod, s.cfg, a_error)) {
+				return false;
+			}
+			return PageIndex(s.cfg, a_page, s.page, s.pageIndex, a_error);
+		}
+	}
+
+	bool Mods(std::vector<ModInfo>& a_out, std::string& a_error)
+	{
+		std::scoped_lock    l(g_lock);
+		std::vector<Config> all;
+		if (!Configs(all, a_error)) {
+			return false;
+		}
+		a_out.clear();
+		for (auto& c : all) {
+			a_out.push_back({ c.name, c.pages });
+		}
+		std::sort(a_out.begin(), a_out.end(), [](const ModInfo& a, const ModInfo& b) { return Util::Lower(a.name) < Util::Lower(b.name); });
+		return true;
+	}
+
+	bool ReadPage(const std::string& a_mod, const std::string& a_page, bool a_details, std::vector<OptionInfo>& a_out, std::string& a_error)
+	{
+		std::scoped_lock l(g_lock);
+		Session          s;
+		if (!Prepare(a_mod, a_page, s, a_error)) {
+			return false;
+		}
+		Util::PapyrusWindow papyrus;
+		if (!Open(s, a_error)) {
+			Close(s);
+			return false;
+		}
+		a_out.clear();
+		for (int i = 0; i < static_cast<int>(s.buf.flags.size()); ++i) {
+			const int type = TypeAt(s.buf, i);
+			const int flags = FlagsAt(s.buf, i);
+			if (type == kTypeEmpty || (flags & kFlagHidden)) {
+				continue;
+			}
+			OptionInfo o;
+			o.index = i;
+			o.type = TypeName(type);
+			o.text = At(s.buf.text, i);
+			o.value = ValueText(type, At(s.buf.str, i), At(s.buf.num, i));
+			o.disabled = (flags & kFlagDisabled) != 0;
+			if (a_details && !o.disabled) {
+				std::string err;
+				if (type == kTypeSlider) {
+					std::vector<double> p;
+					if (SliderParams(s, i, p, err) && p.size() >= 5) {
+						o.range = Util::Num(p[2]) + " to " + Util::Num(p[3]) + ", step " + Util::Num(p[4]) + ", default " + Util::Num(p[1]);
+					}
+				} else if (type == kTypeMenu) {
+					int cur = -1;
+					MenuChoices(s, i, o.choices, cur, err);
+				}
+			}
+			a_out.push_back(std::move(o));
+		}
+		Close(s);
+		spdlog::info("MCM: read {} / {} ({} options)", s.cfg.name, s.page, a_out.size());
+		return true;
+	}
+
+	bool Set(const std::string& a_mod, const std::string& a_page, int a_option, const std::string& a_value, std::string& a_result)
+	{
+		std::scoped_lock l(g_lock);
+		Session          s;
+		if (!Prepare(a_mod, a_page, s, a_result)) {
+			return false;
+		}
+		Util::PapyrusWindow papyrus;
+		if (!Open(s, a_result)) {
+			Close(s);
+			return false;
+		}
+		const int i = a_option;
+		const int type = TypeAt(s.buf, i);
+		const int flags = FlagsAt(s.buf, i);
+		auto      fail = [&](std::string why) {
+            Close(s);
+            a_result = std::move(why);
+            return false;
+		};
+		if (i < 0 || i >= static_cast<int>(s.buf.flags.size()) || type == kTypeEmpty || type == kTypeHeader) {
+			return fail("option " + std::to_string(i) + " is not a setting on this page: read the page again");
+		}
+		if (flags & kFlagDisabled) {
+			return fail("this option is greyed out in the MCM right now (the mod does not allow changing it at the moment)");
+		}
+		const std::string before = ValueText(type, At(s.buf.str, i), At(s.buf.num, i));
+		std::string       err;
+		bool              ok = true;
+		switch (type) {
+		case kTypeToggle: {
+			const auto v = Util::Lower(Util::Trim(a_value));
+			const bool want = v == "on" || v == "true" || v == "1" || v == "yes" || v == "enabled" || v == "enable";
+			const bool wantOff = v == "off" || v == "false" || v == "0" || v == "no" || v == "disabled" || v == "disable";
+			if (!want && !wantOff) {
+				return fail("a toggle needs on or off");
+			}
+			if ((At(s.buf.num, i) != 0) != want) {
+				ok = Call(s.cfg.obj, "SelectOption", RE::MakeFunctionArguments(static_cast<std::int32_t>(i)), err);
+			}
+			break;
+		}
+		case kTypeText:
+			// a text option acts like a button: selecting it does what the mod does on a click
+			ok = Call(s.cfg.obj, "SelectOption", RE::MakeFunctionArguments(static_cast<std::int32_t>(i)), err);
+			break;
+		case kTypeSlider: {
+			char*        end = nullptr;
+			const double d = std::strtod(Util::Trim(a_value).c_str(), &end);
+			if (!end || *end != '\0' || Util::Trim(a_value).empty()) {
+				return fail("a slider needs a number");
+			}
+			std::vector<double> p;
+			if (!SliderParams(s, i, p, err)) {
+				ok = false;
+				break;
+			}
+			if (p.size() >= 4 && (p[2] != 0 || p[3] != 0) && (d < p[2] || d > p[3])) {
+				return fail("out of range: this slider goes from " + Util::Num(p[2]) + " to " + Util::Num(p[3]));
+			}
+			ok = Call(s.cfg.obj, "SetSliderValue", RE::MakeFunctionArguments(static_cast<float>(d)), err);
+			break;
+		}
+		case kTypeMenu: {
+			std::vector<std::string> choices;
+			int                      cur = -1;
+			if (!MenuChoices(s, i, choices, cur, err)) {
+				ok = false;
+				break;
+			}
+			int        pick = -1;
+			const auto want = Util::Lower(Util::Trim(a_value));
+			for (std::size_t k = 0; k < choices.size(); ++k) {
+				if (Util::Lower(choices[k]) == want) {
+					pick = static_cast<int>(k);
+				}
+			}
+			if (pick < 0) {
+				char*      end = nullptr;
+				const long n = std::strtol(want.c_str(), &end, 10);
+				if (end && *end == '\0' && !want.empty() && n >= 0 && n < static_cast<long>(choices.size())) {
+					pick = static_cast<int>(n);
+				}
+			}
+			if (pick < 0) {
+				std::string list;
+				for (const auto& c : choices) {
+					list += (list.empty() ? "" : ", ") + c;
+				}
+				return fail("not one of the choices: " + (list.empty() ? std::string("(the mod gave no list)") : list));
+			}
+			ok = Call(s.cfg.obj, "SetMenuIndex", RE::MakeFunctionArguments(static_cast<std::int32_t>(pick)), err);
+			break;
+		}
+		case kTypeColor: {
+			auto t = Util::Trim(a_value);
+			if (!t.empty() && t[0] == '#') {
+				t.erase(0, 1);
+			}
+			if (t.size() != 6) {
+				return fail("a color needs to look like #FF8800");
+			}
+			const int c = static_cast<int>(std::strtol(t.c_str(), nullptr, 16));
+			if (!Call(s.cfg.obj, "RequestColorDialogData", RE::MakeFunctionArguments(static_cast<std::int32_t>(i)), err)) {
+				ok = false;
+				break;
+			}
+			ok = Call(s.cfg.obj, "SetColorValue", RE::MakeFunctionArguments(static_cast<std::int32_t>(c)), err);
+			break;
+		}
+		case kTypeKeymap: {
+			char*      end = nullptr;
+			const auto t = Util::Trim(a_value);
+			const long code = std::strtol(t.c_str(), &end, 0);
+			if (!end || *end != '\0' || t.empty()) {
+				return fail("a key needs its DirectInput key code (for example 35 for H, -1 for none)");
+			}
+			ok = Call(s.cfg.obj, "RemapKey", RE::MakeFunctionArguments(static_cast<std::int32_t>(i), static_cast<std::int32_t>(code), RE::BSFixedString(""), RE::BSFixedString("")), err);
+			break;
+		}
+		default:
+			return fail("this kind of option cannot be set");
+		}
+		if (!ok) {
+			return fail(err);
+		}
+		// read the page again: what the mod shows now
+		std::string after = "?";
+		if (s.pageIndex >= 0) {
+			std::string e2;
+			if (Call(s.cfg.obj, "SetPage", RE::MakeFunctionArguments(RE::BSFixedString(s.page), static_cast<std::int32_t>(s.pageIndex)), e2)) {
+				s.buf = ReadBuffers(s.cfg.obj);
+			}
+		} else {
+			std::string e2;
+			if (Call(s.cfg.obj, "SetPage", RE::MakeFunctionArguments(RE::BSFixedString(""), static_cast<std::int32_t>(-1)), e2)) {
+				s.buf = ReadBuffers(s.cfg.obj);
+			}
+		}
+		if (i < static_cast<int>(s.buf.flags.size())) {
+			after = ValueText(TypeAt(s.buf, i), At(s.buf.str, i), At(s.buf.num, i));
+		}
+		Close(s);
+		a_result = "done: \"" + At(s.buf.text, i) + "\" was " + before + ", now shows " + after;
+		spdlog::info("MCM: {} / {} option {} -> {} ({})", s.cfg.name, s.page, i, a_value, a_result);
+		return true;
+	}
+
+	bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm)
+	{
+		if (!a_vm) {
+			return false;
+		}
+		a_vm->RegisterFunction("InvokeStringA", "UI", InvokeStringA, true);
+		spdlog::info("MCM: UI.InvokeStringA registered (reads MCM menu choices)");
+		return true;
+	}
+}
