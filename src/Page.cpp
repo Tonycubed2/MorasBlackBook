@@ -2,6 +2,7 @@
 #include "Page.h"
 
 #include "AiSource.h"
+#include "Console.h"
 #include "F1.h"
 #include "Mcm.h"
 #include "Mods.h"
@@ -442,6 +443,9 @@ namespace Page
 				"- second_opinion: asks a second AI engine (when the player set one up) to look for the same thing with the same "
 				"search tools. It cannot change anything.\n"
 				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
+				"- console_commands: the game's console commands, read live from the game (with the ones SKSE plugins add), with "
+				"their parameters and help text. console_run runs one console line, exactly as if the player typed it in the console "
+				"(~), and returns what the console printed.\n"
 				"\nHOW TO WORK\n"
 				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
 				"- FINDING A SETTING: always search BOTH places, mcm_search and f1_list with search, each with several words at once: the "
@@ -472,6 +476,14 @@ namespace Page
 				"- Resetting stats: say first exactly which stats and to what values (stats shows the \"standard\" value), because skill "
 				"levels and level-up gains are lost. " + Stats::Describe() + "\n"
 				"- If a tool says the F1 menu must stay open on this page, tell the player to keep it open and try again.\n"
+				"- CONSOLE: you know Skyrim's console well; check a command's exact name and parameters with console_commands before "
+				"you use or suggest one you are not sure of. Prefer an MCM, F1 or stats tool when one does the job; use console_run "
+				"when the console is the way (items, spells, perks, quests, teleporting, weather, time, unlocking, and so on). Item, "
+				"spell and other ids from mods change with the load order: find them first (help \"<name>\" 4 lists matching ids) "
+				"and never guess one. Say what a command does before running it; some cannot be undone (killing, removing, quest "
+				"stages): say so plainly.\n"
+				"- COMMANDS FOR THE PLAYER: whenever you show a console command (to run or for the player to type), put each one on its "
+				"own line inside a ``` block, nothing else on that line, so the page shows it with a Copy button.\n"
 				"- Plain, short language. Plain text, short paragraphs or simple \"- \" lists.\n";
 		}
 
@@ -569,6 +581,10 @@ namespace Page
 					R"J({"type":"object","properties":{"stats":{"type":"array","items":{"type":"string"},"description":"stat names, or \"skills\", \"attributes\", \"all\""},"why":{"type":"string"}},"required":["stats"]})J" },
 				{ "stats_reset", "Put stats back to their standard (start) value and clear their bonuses and damage.",
 					R"J({"type":"object","properties":{"stats":{"type":"array","items":{"type":"string"},"description":"stat names, or \"skills\", \"attributes\", \"all\""},"why":{"type":"string"}},"required":["stats"]})J" },
+				{ "console_commands", "The game's console commands (live from the game, incl. ones SKSE plugins add): name, short name, parameters, help text. Matches any of the words; no words = all of them (long).",
+					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"words to look for in the name or help, e.g. additem, item, inventory"}}})J" },
+				{ "console_run", "Run one console line, exactly as if the player typed it in the console, and get what the console printed.",
+					R"J({"type":"object","properties":{"command":{"type":"string","description":"one console line, e.g. player.additem f 100"},"target":{"type":"string","description":"the reference for commands without a prefix: selected (the one picked in the console, the default), player, or none"},"why":{"type":"string","description":"one plain sentence for the player: what this does"}},"required":["command"]})J" },
 			};
 		}
 
@@ -589,7 +605,7 @@ namespace Page
 		// what the second AI may use: every tool that only reads
 		std::vector<ai::Tool> ReadOnlyTools()
 		{
-			static const std::set<std::string> changes{ "f1_set", "mcm_set", "mcm_fix", "stats_set_base", "stats_clear_bonuses", "stats_reset", "second_opinion" };
+			static const std::set<std::string> changes{ "f1_set", "mcm_set", "mcm_fix", "stats_set_base", "stats_clear_bonuses", "stats_reset", "second_opinion", "console_run" };
 			std::vector<ai::Tool>                out;
 			for (auto& t : Tools()) {
 				if (!changes.contains(t.name)) {
@@ -985,6 +1001,33 @@ namespace Page
 				return r;
 			}
 
+			// ---------------- console
+			if (name == "console_commands") {
+				const auto words = args.list("words");
+				std::string list;
+				for (const auto& w : words) {
+					list += (list.empty() ? "" : ", ") + w;
+				}
+				a_shown = list.empty() ? "read the console command list" : "looked up console commands: " + list;
+				return Cut(Console::Search(words));
+			}
+			if (name == "console_run") {
+				const auto command = Util::Trim(args.str("command"));
+				auto       target = Util::Lower(args.str("target"));
+				if (target == "none") {
+					target = "-";
+				}
+				const auto what = "console: " + command;
+				a_shown = what;
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				bool ok = false;
+				auto r = Console::Run(command, target, ok);
+				a_error = !ok;
+				return r;
+			}
+
 			return fail("no tool " + name + " here");
 		}
 
@@ -1325,6 +1368,59 @@ namespace Page
 			im::Spacing();
 		}
 
+		// Mora's reply: plain lines as text; lines inside ``` blocks (console commands) each in a box with a Copy button
+		void DrawReply(const std::string& a_text)
+		{
+			bool        code = false;
+			int         row = 0;
+			std::string para;
+			auto        flush = [&] {
+                if (!para.empty()) {
+                    im::TextWrapped("%s", para.c_str());
+                    para.clear();
+                }
+			};
+			std::size_t pos = 0;
+			while (pos <= a_text.size()) {
+				auto end = a_text.find('\n', pos);
+				if (end == std::string::npos) {
+					end = a_text.size();
+				}
+				auto line = a_text.substr(pos, end - pos);
+				pos = end + 1;
+				if (!line.empty() && line.back() == '\r') {
+					line.pop_back();
+				}
+				if (Util::Trim(line).rfind("```", 0) == 0) {
+					flush();
+					code = !code;
+					continue;
+				}
+				if (!code) {
+					para += (para.empty() ? "" : "\n") + line;
+					continue;
+				}
+				const auto cmd = Util::Trim(line);
+				if (cmd.empty()) {
+					continue;
+				}
+				im::PushID(row++);
+				if (im::SmallButton("Copy")) {
+					im::SetClipboardText(cmd.c_str());
+				}
+				im::SameLine();
+				im::PushStyleColor(im::ImGuiCol_Text, V4(g_look.you));
+				im::PushStyleColor(im::ImGuiCol_FrameBg, Mix(0.16f));
+				std::string buf = cmd;
+				im::SetNextItemWidth(-1);
+				// read-only box: the text can also be selected with the mouse and copied with Ctrl+C
+				im::InputText("##cmd", buf.data(), buf.size() + 1, im::ImGuiInputTextFlags_ReadOnly);
+				im::PopStyleColor(2);
+				im::PopID();
+			}
+			flush();
+		}
+
 		void __stdcall Render()
 		{
 			Setup();
@@ -1424,11 +1520,17 @@ namespace Page
 						break;
 					case ai::Message::Role::kAssistant:
 						if (!m.text.empty()) {
+							im::PushID(static_cast<int>(&m - a_msgs.data()));
 							im::Spacing();
 							im::TextColored(V4(g_look.mora), "%s", "Mora");
-							im::TextWrapped("%s", m.text.c_str());
+							im::SameLine();
+							if (im::SmallButton("Copy reply")) {
+								im::SetClipboardText(m.text.c_str());
+							}
+							DrawReply(m.text);
 							im::Spacing();
 							im::Separator();
+							im::PopID();
 						}
 						break;
 					case ai::Message::Role::kTool:
