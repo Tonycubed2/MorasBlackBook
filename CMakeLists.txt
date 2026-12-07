@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 # Mora's Black Book - type what you want changed (MCM menus, F1 menu, player stats) and an AI does it.
-project(MorasBlackBook VERSION 5.0.0 LANGUAGES C CXX)
+project(MorasBlackBook VERSION 6.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,6 +60,7 @@ target_link_libraries(${PROJECT_NAME}
         crypt32
         shell32
         ole32
+        advapi32
 )
 
 set_target_properties(${PROJECT_NAME} PROPERTIES

@@ -16,6 +16,8 @@ namespace Mods
 	bool        Search(const std::vector<std::string>& a_words, std::vector<Hit>& a_out, std::string& a_error);
 	std::string Describe(const std::string& a_name);  // an MO2 mod's whole description (cut to a few thousand characters)
 	std::string Source();
+	// Mora's Black Book's own MO2 mod folder (the one holding SKSE\Plugins\MorasBlackBook.dll); empty without MO2
+	std::filesystem::path OwnFolder();
 	// why an installed mod may not work or show its menu: its plugins loaded (and their masters), its SKSE DLLs
 	// loaded (and what SKSE's log says about them), its MCM listed by SkyUI
 	std::string Check(const std::string& a_name);                             // where the list came from, for the log and the AI

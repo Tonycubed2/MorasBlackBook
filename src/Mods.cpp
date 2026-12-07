@@ -533,6 +533,23 @@ namespace Mods
 		return out;
 	}
 
+	std::filesystem::path OwnFolder()
+	{
+		std::scoped_lock l(g_lock);
+		Load();
+		if (g_modsDir.empty()) {
+			return {};
+		}
+		std::error_code ec;
+		for (const auto& m : g_mods) {
+			const auto dir = g_modsDir / Util::Wide(m.name);
+			if (std::filesystem::exists(dir / "SKSE" / "Plugins" / "MorasBlackBook.dll", ec)) {
+				return dir;
+			}
+		}
+		return {};
+	}
+
 	std::string Source()
 	{
 		std::scoped_lock l(g_lock);

@@ -133,23 +133,107 @@ namespace Page
 			}
 		}
 
-		// fonts the menu loaded at start: the font files in Data\SKSE\Plugins\Fonts (not the icon fonts)
-		std::vector<std::string> Fonts()
+		// the fonts the menu can use: .ttf/.otf files in Data\SKSE\Plugins\Fonts (not its icon fonts). The menu loads them
+		// once, when the game starts, so the list taken the first time is what it has now.
+		std::vector<std::string> FontsInFolder()
 		{
-			static std::vector<std::string> list;
-			static bool                     done = false;
-			if (!done) {
-				done = true;
-				std::error_code ec;
-				for (std::filesystem::directory_iterator it(std::filesystem::path("Data") / "SKSE" / "Plugins" / "Fonts", ec), end; !ec && it != end; it.increment(ec)) {
-					const auto ext = Util::Lower(it->path().extension().string());
-					const auto name = it->path().filename().string();
-					if ((ext == ".ttf" || ext == ".otf") && Util::Lower(name).rfind("fa-", 0) != 0) {
-						list.push_back(name);
-					}
+			std::vector<std::string> list;
+			std::error_code          ec;
+			for (std::filesystem::directory_iterator it(std::filesystem::path("Data") / "SKSE" / "Plugins" / "Fonts", ec), end; !ec && it != end; it.increment(ec)) {
+				const auto ext = Util::Lower(it->path().extension().string());
+				const auto name = it->path().filename().string();
+				if ((ext == ".ttf" || ext == ".otf") && Util::Lower(name).rfind("fa-", 0) != 0) {
+					list.push_back(name);
 				}
 			}
+			std::sort(list.begin(), list.end());
 			return list;
+		}
+		const std::vector<std::string>& LoadedFonts()
+		{
+			static const auto list = FontsInFolder();
+			return list;
+		}
+		std::vector<std::string> g_copiedFonts;  // copied this session: usable after the next start
+		std::string              g_fontNote;
+
+		struct WinFont
+		{
+			std::string           name;  // "Segoe UI"
+			std::filesystem::path path;
+		};
+
+		// the fonts installed in Windows, from the registry (the names Windows shows); only .ttf / .otf files, the kinds
+		// the menu can load
+		const std::vector<WinFont>& WindowsFonts()
+		{
+			static std::vector<WinFont> list;
+			static bool                 done = false;
+			if (done) {
+				return list;
+			}
+			done = true;
+			wchar_t winDir[MAX_PATH]{};
+			GetWindowsDirectoryW(winDir, MAX_PATH);
+			const std::filesystem::path sysFonts = std::filesystem::path(winDir) / L"Fonts";
+			for (HKEY root : { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER }) {
+				HKEY key = nullptr;
+				if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+					continue;
+				}
+				for (DWORD i = 0;; ++i) {
+					wchar_t valueName[512];
+					DWORD   nameLen = 512;
+					wchar_t data[1024];
+					DWORD   dataLen = sizeof(data);
+					DWORD   type = 0;
+					if (RegEnumValueW(key, i, valueName, &nameLen, nullptr, &type, reinterpret_cast<BYTE*>(data), &dataLen) != ERROR_SUCCESS) {
+						break;
+					}
+					if (type != REG_SZ) {
+						continue;
+					}
+					data[std::min<DWORD>(dataLen / sizeof(wchar_t), 1023)] = L'\0';
+					std::filesystem::path file(data);
+					if (file.is_relative()) {
+						file = sysFonts / file;
+					}
+					const auto ext = Util::Lower(file.extension().string());
+					if (ext != ".ttf" && ext != ".otf") {
+						continue;
+					}
+					std::string name = Util::Utf8(valueName);
+					if (const auto p = name.find(" (TrueType)"); p != std::string::npos) {
+						name.resize(p);
+					}
+					if (const auto p = name.find(" (OpenType)"); p != std::string::npos) {
+						name.resize(p);
+					}
+					list.push_back({ name, file });
+				}
+				RegCloseKey(key);
+			}
+			std::sort(list.begin(), list.end(), [](const WinFont& a, const WinFont& b) { return Util::Lower(a.name) < Util::Lower(b.name); });
+			return list;
+		}
+
+		// copies a Windows font into Mora's own MO2 folder (SKSE\Plugins\Fonts), or else into the game's Data folder
+		bool CopyFont(const WinFont& a_font, std::string& a_note)
+		{
+			std::filesystem::path dir = Mods::OwnFolder();
+			dir = dir.empty() ? std::filesystem::path("Data") / "SKSE" / "Plugins" / "Fonts" : dir / "SKSE" / "Plugins" / "Fonts";
+			std::error_code ec;
+			std::filesystem::create_directories(dir, ec);
+			const auto target = dir / a_font.path.filename();
+			std::filesystem::copy_file(a_font.path, target, std::filesystem::copy_options::overwrite_existing, ec);
+			if (ec) {
+				a_note = "Could not copy " + a_font.path.string() + ": " + ec.message();
+				return false;
+			}
+			spdlog::info("Look: copied the font {} to {}", a_font.path.string(), target.string());
+			a_note = "Copied \"" + a_font.name + "\" to " + dir.string() + ". Restart Skyrim: the menu loads fonts when the game starts, "
+			         "then Mora uses this one.";
+			return true;
 		}
 
 		im::ImVec4 V4(const float* c, float a = 1.0f) { return im::ImVec4(c[0], c[1], c[2], a); }
@@ -960,7 +1044,8 @@ namespace Page
 			Help("1.00 = fully solid. Lower lets the game show through.");
 			im::SetNextItemWidth(im::GetFontSize() * 12.0f);
 			changed |= im::SliderFloat("Text size", &g_look.scale, 0.6f, 2.5f, "%.2f");
-			const auto               fonts = Fonts();
+			// the font: one the menu has loaded, or a Windows font copied for the next start
+			const auto&              fonts = LoadedFonts();
 			std::vector<std::string> labels{ "The menu's own font" };
 			int                      cur = 0;
 			for (std::size_t i = 0; i < fonts.size(); ++i) {
@@ -978,8 +1063,60 @@ namespace Page
 				g_look.font = cur == 0 ? std::string() : fonts[static_cast<std::size_t>(cur - 1)];
 				changed = true;
 			}
-			Help("More fonts: put a .ttf file in Data\\SKSE\\Plugins\\Fonts (a new MO2 mod folder works) and start the game again: "
-				 "the menu loads fonts when the game starts.");
+			Help("The fonts the menu loaded when the game started. To add one of your Windows fonts, use \"Add a Windows font\" below.");
+			if (!g_look.font.empty() && std::find(g_copiedFonts.begin(), g_copiedFonts.end(), g_look.font) != g_copiedFonts.end()) {
+				im::TextColored(kYellow, "%s", ("\"" + g_look.font + "\" is used after you restart Skyrim.").c_str());
+			}
+
+			if (im::TreeNode("Add a Windows font")) {
+				im::TextWrapped("%s",
+					"How it works:\n"
+					"1. Type part of a font's name below and click the font in the list.\n"
+					"2. Press \"Copy this font\". Mora copies the font file into its own MO2 folder (SKSE\\Plugins\\Fonts). Windows and the "
+					"font itself are not changed.\n"
+					"3. Restart Skyrim. The F1 menu loads fonts only when the game starts; after that Mora's page uses the new font.\n"
+					"To undo: pick \"The menu's own font\" above. The copied file can stay, or delete it from Mora's MO2 folder.\n"
+					"Keep it to a few fonts: every font file in that folder is loaded at game start and makes the menu's font image bigger.");
+				static char filter[64] = {};
+				static int  picked = -1;
+				im::SetNextItemWidth(im::GetFontSize() * 16.0f);
+				im::InputTextWithHint("##fontfilter", "Search Windows fonts", filter, sizeof(filter));
+				const auto& win = WindowsFonts();
+				const auto  want = Util::Lower(filter);
+				std::vector<int> shown;
+				for (int i = 0; i < static_cast<int>(win.size()) && shown.size() < 300; ++i) {
+					if (want.empty() || Util::Lower(win[static_cast<std::size_t>(i)].name).find(want) != std::string::npos) {
+						shown.push_back(i);
+					}
+				}
+				im::BeginChild("##winfonts", im::ImVec2(im::GetFontSize() * 20.0f, im::GetFontSize() * 8.0f), im::ImGuiChildFlags_Border, 0);
+				for (int i : shown) {
+					const auto& f = win[static_cast<std::size_t>(i)];
+					if (im::Selectable((f.name + "##" + std::to_string(i)).c_str(), picked == i)) {
+						picked = i;
+					}
+				}
+				if (shown.empty()) {
+					im::TextDisabled("%s", "no font matches");
+				}
+				im::EndChild();
+				const bool can = picked >= 0 && picked < static_cast<int>(win.size());
+				im::BeginDisabled(!can);
+				if (im::Button("Copy this font")) {
+					const auto& f = win[static_cast<std::size_t>(picked)];
+					if (CopyFont(f, g_fontNote)) {
+						const auto file = f.path.filename().string();
+						g_copiedFonts.push_back(file);
+						g_look.font = file;
+						changed = true;
+					}
+				}
+				im::EndDisabled();
+				if (!g_fontNote.empty()) {
+					im::TextWrapped("%s", g_fontNote.c_str());
+				}
+				im::TreePop();
+			}
 			if (im::Button("Back to the standard look")) {
 				g_look = Look{};
 				changed = true;
