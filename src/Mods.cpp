@@ -1,6 +1,7 @@
 #include "PCH.h"
 #include "Mods.h"
 
+#include "Mcm.h"
 #include "Util.h"
 
 #include <ShlObj.h>
@@ -21,6 +22,7 @@ namespace Mods
 		std::vector<std::string> g_plugins;  // loaded plugins
 		std::vector<std::string> g_files;    // Data\SKSE\Plugins
 		std::string              g_source = "not read yet";
+		std::filesystem::path    g_modsDir;  // MO2's mods folder
 
 		std::string Trim(std::string s) { return Util::Trim(std::move(s)); }
 
@@ -214,6 +216,9 @@ namespace Mods
 				return;
 			}
 			const bool haveMods = std::filesystem::exists(mods, ec);
+			if (haveMods) {
+				g_modsDir = mods;
+			}
 			for (std::string l; std::getline(list, l);) {
 				if (!l.empty() && l.back() == '\r') {
 					l.pop_back();
@@ -337,6 +342,195 @@ namespace Mods
 			}
 		}
 		return "no enabled mod named \"" + a_name + "\"";
+	}
+
+	namespace
+	{
+		// the masters a plugin needs, from its header (TES4 record, MAST subrecords)
+		std::vector<std::string> Masters(const std::filesystem::path& a_plugin)
+		{
+			std::vector<std::string> out;
+			std::ifstream            f(a_plugin, std::ios::binary);
+			char                     hdr[24];
+			if (!f.read(hdr, 24) || std::string(hdr, 4) != "TES4") {
+				return out;
+			}
+			const std::uint32_t size = *reinterpret_cast<std::uint32_t*>(hdr + 4);
+			if (size > 1 << 20) {
+				return out;
+			}
+			std::string data(size, '\0');
+			if (!f.read(data.data(), size)) {
+				return out;
+			}
+			std::size_t   pos = 0;
+			std::uint32_t big = 0;
+			while (pos + 6 <= data.size()) {
+				const std::string   type = data.substr(pos, 4);
+				std::uint32_t       len = *reinterpret_cast<const std::uint16_t*>(data.data() + pos + 4);
+				pos += 6;
+				if (type == "XXXX") {
+					big = *reinterpret_cast<const std::uint32_t*>(data.data() + pos);
+					pos += len;
+					continue;
+				}
+				if (big) {
+					len = big;
+					big = 0;
+				}
+				if (pos + len > data.size()) {
+					break;
+				}
+				if (type == "MAST") {
+					out.emplace_back(data.c_str() + pos);
+				}
+				pos += len;
+			}
+			return out;
+		}
+
+		std::vector<std::string> SkseLogLines(const std::string& a_dll)
+		{
+			std::vector<std::string> out;
+			const auto               dir = SKSE::log::log_directory();
+			if (!dir) {
+				return out;
+			}
+			std::ifstream f(*dir / "skse64.log", std::ios::binary);
+			const auto    want = Util::Lower(a_dll);
+			const auto    stem = Util::Lower(std::filesystem::path(a_dll).stem().string());
+			for (std::string l; std::getline(f, l);) {
+				const auto low = Util::Lower(l);
+				if ((low.find(want) != std::string::npos || low.find("\"" + stem + "\"") != std::string::npos) &&
+					(low.find("couldn't") != std::string::npos || low.find("error") != std::string::npos || low.find("disabled") != std::string::npos ||
+						low.find("incompatible") != std::string::npos || low.find("not loaded") != std::string::npos || low.find("loaded correctly") != std::string::npos)) {
+					if (!l.empty() && l.back() == '\r') {
+						l.pop_back();
+					}
+					out.push_back(l);
+				}
+			}
+			return out;
+		}
+	}
+
+	std::string Check(const std::string& a_name)
+	{
+		std::filesystem::path folder;
+		std::string           name;
+		{
+			std::scoped_lock l(g_lock);
+			Load();
+			const auto want = Util::Lower(Trim(a_name));
+			for (const auto& m : g_mods) {
+				if (Util::Lower(m.name) == want) {
+					name = m.name;
+				}
+			}
+			if (name.empty()) {
+				for (const auto& m : g_mods) {
+					if (Util::Lower(m.name).find(want) != std::string::npos) {
+						name = m.name;
+						break;
+					}
+				}
+			}
+			if (name.empty()) {
+				return "no enabled Mod Organizer 2 mod named \"" + a_name + "\"";
+			}
+			if (g_modsDir.empty()) {
+				return name + ": Mod Organizer 2's mods folder was not found, so its files cannot be checked";
+			}
+			folder = g_modsDir / Util::Wide(name);
+		}
+		std::string     out = "Mod \"" + name + "\":\n";
+		std::error_code ec;
+
+		// plugins
+		std::vector<std::filesystem::path> plugins;
+		for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+			const auto ext = Util::Lower(it->path().extension().string());
+			if (ext == ".esp" || ext == ".esm" || ext == ".esl") {
+				plugins.push_back(it->path());
+			}
+		}
+		std::vector<std::string> pluginNames;
+		for (const auto& p : plugins) {
+			const auto file = p.filename().string();
+			pluginNames.push_back(Util::Lower(file));
+			bool                     loaded = false;
+			std::vector<std::string> missing;
+			const auto               masters = Masters(p);
+			Util::RunOnMain([&] {
+				auto* dh = RE::TESDataHandler::GetSingleton();
+				if (!dh) {
+					return;
+				}
+				loaded = dh->LookupModByName(file) != nullptr;
+				for (const auto& m : masters) {
+					if (!dh->LookupModByName(m)) {
+						missing.push_back(m);
+					}
+				}
+			});
+			out += "- plugin " + file + ": " + (loaded ? "loaded" : "NOT loaded (not ticked in the plugin list, or a master is missing)");
+			if (!masters.empty()) {
+				out += "; needs " + std::to_string(masters.size()) + " masters";
+			}
+			if (!missing.empty()) {
+				out += "; MISSING masters:";
+				for (const auto& m : missing) {
+					out += " " + m;
+				}
+			}
+			out += "\n";
+		}
+		if (plugins.empty()) {
+			out += "- no plugin (.esp/.esm/.esl)\n";
+		}
+
+		// SKSE DLLs
+		bool anyDll = false;
+		for (std::filesystem::directory_iterator it(folder / "SKSE" / "Plugins", ec), end; !ec && it != end; it.increment(ec)) {
+			if (Util::Lower(it->path().extension().string()) != ".dll") {
+				continue;
+			}
+			anyDll = true;
+			const auto file = it->path().filename();
+			const bool loaded = GetModuleHandleW(file.c_str()) != nullptr;
+			out += "- SKSE DLL " + file.string() + ": " + (loaded ? "loaded" : "NOT loaded") + "\n";
+			if (!loaded) {
+				for (const auto& l : SkseLogLines(file.string())) {
+					out += "    skse64.log: " + l + "\n";
+				}
+			}
+		}
+		if (!anyDll) {
+			out += "- no SKSE DLL\n";
+		}
+
+		// MCM menus of its plugins that SkyUI does not list
+		std::vector<Mcm::Orphan> orphans;
+		std::string              err;
+		if (Mcm::Unregistered(orphans, err)) {
+			bool any = false;
+			for (const auto& o : orphans) {
+				if (std::find(pluginNames.begin(), pluginNames.end(), Util::Lower(o.plugin)) == pluginNames.end()) {
+					continue;
+				}
+				any = true;
+				char id[16];
+				std::snprintf(id, sizeof(id), "%08X", o.formID);
+				out += "- MCM \"" + o.modName + "\" (script " + o.script + ", quest " + o.quest + ", quest id " + id + "): NOT listed by SkyUI, quest " +
+				       (o.running ? "running" : "NOT running") + (o.configID < 0 ? ", never registered" : "") + " -> mcm_fix can repair this\n";
+			}
+			if (!any && !plugins.empty()) {
+				out += "- its MCM (if it has one) is listed by SkyUI, or it has none\n";
+			}
+		}
+		out += "Requirements: read them in mod_info (the Nexus description) and check each with mods_search.";
+		spdlog::info("Mods: check of {}:\n{}", name, out);
+		return out;
 	}
 
 	std::string Source()

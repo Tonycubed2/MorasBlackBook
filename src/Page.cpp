@@ -70,6 +70,9 @@ namespace Page
 				"they do, the loaded plugins and the files under Data\\SKSE\\Plugins. mod_info: one mod's whole description. Use them "
 				"to learn WHICH mod does what the player wants and HOW (a hotkey, a power, an MCM page), then find that mod's settings "
 				"with mcm_search / mcm_list / f1_list by the mod's name.\n"
+				"- mod_check: why an installed mod may not work or show its menu: are its plugins loaded and their masters present, are "
+				"its SKSE DLLs loaded (and what SKSE's log says), is its MCM listed by SkyUI. mcm_missing: every MCM the game loaded "
+				"that SkyUI does not list. mcm_fix: makes one of those register (starts its quest if stopped).\n"
 				"- stats: the player's stats. stats_set_base, stats_clear_bonuses, stats_reset change them.\n"
 				"\nHOW TO WORK\n"
 				"- Look before you change: find the option with the list tools; never guess ids, indexes, names or values.\n"
@@ -81,6 +84,11 @@ namespace Page
 				"what you searched for. A mod that matches only in passing (a follower option, a compatibility patch, an armor called "
 				"\"Hide Armor\") is not the answer: read its description (mod_info) to be sure. If the right mod is installed but its "
 				"menu was not found, say which mod it is, what its description says about using it, and where its settings should be.\n"
+				"- VET IT THE FIRST TIME: when you find the mod for the job but its menu does not show or it seems not to work, check it "
+				"right away without being asked: mod_check on it, then read its requirements in mod_info (the Nexus description: "
+				"\"Requirements\", \"requires\", \"needs\") and check EACH one with mods_search. Report plainly: which requirements are "
+				"installed, which are missing or not loaded, and what mod_check found. If its MCM is loaded but not listed, offer "
+				"mcm_fix (it needs the player's OK like any change).\n"
 				"- When a request is unclear or several options could match, ask the player which one (name them).\n"
 				"- Change exactly what was asked, nothing more. Before each change say in one short sentence what you will do; the player "
 				"may have to approve it, and if they do not, do not retry: ask what they want instead.\n"
@@ -174,6 +182,12 @@ namespace Page
 					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"several words and synonyms, e.g. helmet, headgear, hide helmet, toggle"}},"required":["words"]})J" },
 				{ "mod_info", "The whole Nexus description of one enabled Mod Organizer 2 mod (as mods_search names it).",
 					R"J({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})J" },
+				{ "mod_check", "Why an installed mod may not work or show its menu: plugins loaded and masters present, SKSE DLLs loaded (with SKSE's log), MCM listed by SkyUI.",
+					R"J({"type":"object","properties":{"name":{"type":"string","description":"the Mod Organizer 2 mod name, as mods_search shows it"}},"required":["name"]})J" },
+				{ "mcm_missing", "Every MCM script the game loaded that SkyUI does not list (its menu does not show): mod name, plugin, quest, running or not.",
+					R"J({"type":"object","properties":{}})J" },
+				{ "mcm_fix", "Make one unlisted MCM register with SkyUI: starts its quest if stopped, else has it register again. Can take up to 40 seconds.",
+					R"J({"type":"object","properties":{"quest_id":{"type":"string","description":"the quest id from mcm_missing or mod_check, 8 hex digits"},"why":{"type":"string"}},"required":["quest_id"]})J" },
 				{ "stats", "The player's stats: base, current, permanent and temporary bonuses, damage, and the standard (start) value.",
 					R"J({"type":"object","properties":{}})J" },
 				{ "stats_set_base", "Set one stat's base value.",
@@ -430,6 +444,44 @@ namespace Page
 			if (name == "mod_info") {
 				a_shown = "read the description of " + args.str("name");
 				return Mods::Describe(args.str("name"));
+			}
+
+			if (name == "mod_check") {
+				a_shown = "checked the mod " + args.str("name");
+				return Mods::Check(args.str("name"));
+			}
+			if (name == "mcm_missing") {
+				a_shown = "looked for MCM menus SkyUI does not list";
+				std::vector<Mcm::Orphan> list;
+				std::string              err;
+				if (!Mcm::Unregistered(list, err)) {
+					return fail(err);
+				}
+				std::string out;
+				for (const auto& o : list) {
+					char id[16];
+					std::snprintf(id, sizeof(id), "%08X", o.formID);
+					out += "- \"" + o.modName + "\" in " + o.plugin + ": quest " + o.quest + " id " + id + ", " + (o.running ? "running" : "NOT running") +
+					       (o.configID < 0 ? ", never registered" : "") + "\n";
+				}
+				return Cut(out.empty() ? std::string("every MCM the game loaded is listed by SkyUI") : out);
+			}
+			if (name == "mcm_fix") {
+				const auto    idText = args.str("quest_id");
+				std::uint32_t id = static_cast<std::uint32_t>(std::strtoul(idText.c_str(), nullptr, 16));
+				const auto    what = "make the MCM of quest " + idText + " show up";
+				a_shown = what;
+				if (!id) {
+					return fail("needs the quest id (8 hex digits)");
+				}
+				if (!Chat().approve(why(what), what)) {
+					return fail("the player did not allow this change");
+				}
+				std::string result;
+				if (!Mcm::Revive(id, result)) {
+					return fail(result);
+				}
+				return result;
 			}
 
 			// ---------------- stats

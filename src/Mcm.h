@@ -38,6 +38,18 @@ namespace Mcm
 	bool ReadPage(const std::string& a_mod, const std::string& a_page, bool a_details, std::vector<OptionInfo>& a_out, std::string& a_error);
 	bool Set(const std::string& a_mod, const std::string& a_page, int a_option, const std::string& a_value, std::string& a_result);
 
+	// MCM scripts the game has loaded that SkyUI does not list (their menu does not show)
+	struct Orphan
+	{
+		std::uint32_t formID = 0;  // the quest
+		std::string   quest, plugin, script, modName;
+		bool          running = false;
+		int           configID = -1;
+	};
+	bool Unregistered(std::vector<Orphan>& a_out, std::string& a_error);
+	// starts the quest if it is stopped, else has the script register again (OnGameReload); waits until SkyUI lists it
+	bool Revive(std::uint32_t a_questFormID, std::string& a_result);
+
 	// SKSE Papyrus registration: UI.InvokeStringA, to see the choices an MCM menu option offers
 	bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm);
 }

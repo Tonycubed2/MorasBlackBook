@@ -776,6 +776,168 @@ namespace Mcm
 		return true;
 	}
 
+	namespace
+	{
+		bool DerivesFromConfigBase(const RE::BSScript::ObjectTypeInfo* a_type, std::string& a_script)
+		{
+			a_script = a_type && a_type->GetName() ? a_type->GetName() : "";
+			for (auto* t = a_type; t; t = t->GetParent()) {
+				if (t->GetName() && Util::Lower(t->GetName()) == "ski_configbase") {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		std::string QuestName(RE::TESQuest* a_q)
+		{
+			std::string n = a_q->GetFormEditorID() ? a_q->GetFormEditorID() : "";
+			if (n.empty() && a_q->GetName() && *a_q->GetName()) {
+				n = a_q->GetName();
+			}
+			char id[16];
+			std::snprintf(id, sizeof(id), "%08X", a_q->GetFormID());
+			return n.empty() ? std::string(id) : n + " (" + id + ")";
+		}
+	}
+
+	bool Unregistered(std::vector<Orphan>& a_out, std::string& a_error)
+	{
+		std::scoped_lock    l(g_lock);
+		std::vector<Config> all;
+		std::string         ignore;
+		Configs(all, ignore);  // empty is fine: then every MCM script is unlisted
+		std::set<const RE::BSScript::Object*> listed;
+		for (const auto& c : all) {
+			listed.insert(c.obj.get());
+		}
+		a_out.clear();
+		const bool ran = Util::RunOnMain([&] {
+			auto* vm = VM::GetSingleton();
+			auto* dh = RE::TESDataHandler::GetSingleton();
+			if (!vm || !dh) {
+				return;
+			}
+			auto* policy = vm->GetObjectHandlePolicy();
+			for (auto* q : dh->GetFormArray<RE::TESQuest>()) {
+				if (!q) {
+					continue;
+				}
+				const auto                h = policy->GetHandleForObject(RE::FormType::Quest, q);
+				std::vector<Obj>          objs;
+				{
+					RE::BSSpinLockGuard guard(vm->attachedScriptsLock);
+					if (auto it = vm->attachedScripts.find(h); it != vm->attachedScripts.end()) {
+						for (auto& a : it->second) {
+							if (auto* o = a.get()) {
+								objs.emplace_back(o);
+							}
+						}
+					}
+				}
+				for (auto& o : objs) {
+					std::string script;
+					if (!DerivesFromConfigBase(o->GetTypeInfo(), script) || listed.contains(o.get())) {
+						continue;
+					}
+					Orphan x;
+					x.formID = q->GetFormID();
+					x.quest = QuestName(q);
+					x.plugin = q->GetFile(0) ? std::string(q->GetFile(0)->GetFilename()) : std::string("?");
+					x.script = script;
+					const auto names = o->GetProperty("ModName");
+					x.modName = names && names->IsString() ? Util::Translate(std::string(names->GetString())) : std::string();
+					if (const auto* id = o->GetVariable("_configID")) {
+						x.configID = id->GetSInt();
+					}
+					x.running = q->IsRunning();
+					a_out.push_back(std::move(x));
+				}
+			}
+		});
+		if (!ran) {
+			a_error = "the game did not answer in time";
+			return false;
+		}
+		spdlog::info("MCM: {} MCM scripts are loaded but not listed by SkyUI", a_out.size());
+		for (const auto& o : a_out) {
+			spdlog::info("  {} [{}] in {}: {} ({}, config id {})", o.modName, o.script, o.plugin, o.quest, o.running ? "running" : "NOT running", o.configID);
+		}
+		return true;
+	}
+
+	bool Revive(std::uint32_t a_questFormID, std::string& a_result)
+	{
+		std::vector<Orphan> orphans;
+		std::string         err;
+		if (!Unregistered(orphans, err)) {
+			a_result = err;
+			return false;
+		}
+		const auto it = std::find_if(orphans.begin(), orphans.end(), [&](const Orphan& o) { return o.formID == a_questFormID; });
+		if (it == orphans.end()) {
+			a_result = "that quest has no unlisted MCM (maybe it is listed now)";
+			return false;
+		}
+		const Orphan target = *it;
+		bool         started = false;
+		{
+			std::scoped_lock l(g_lock);
+			Util::PapyrusWindow papyrus;
+			if (!target.running) {
+				Util::RunOnMain([&] {
+					if (auto* q = RE::TESForm::LookupByID<RE::TESQuest>(a_questFormID)) {
+						started = q->Start();
+					}
+				});
+				if (!started) {
+					a_result = "the quest " + target.quest + " would not start";
+					return false;
+				}
+			} else {
+				// the script registers with SkyUI when it hears SkyUI's "ready" call: have it listen again
+				Obj obj;
+				Util::RunOnMain([&] {
+					auto* vm = VM::GetSingleton();
+					auto* q = RE::TESForm::LookupByID<RE::TESQuest>(a_questFormID);
+					if (!vm || !q) {
+						return;
+					}
+					const auto          h = vm->GetObjectHandlePolicy()->GetHandleForObject(RE::FormType::Quest, q);
+					RE::BSSpinLockGuard guard(vm->attachedScriptsLock);
+					if (auto f = vm->attachedScripts.find(h); f != vm->attachedScripts.end()) {
+						for (auto& a : f->second) {
+							std::string script;
+							if (auto* o = a.get(); o && DerivesFromConfigBase(o->GetTypeInfo(), script)) {
+								obj = Obj(o);
+							}
+						}
+					}
+				});
+				if (!obj || !Call(obj, "OnGameReload", RE::MakeFunctionArguments(), err)) {
+					a_result = "could not make " + target.quest + " register again: " + err;
+					return false;
+				}
+			}
+			// SkyUI calls "ready" every 30 seconds; wait for the menu to show up in its list
+			for (int i = 0; i < 40; ++i) {
+				std::this_thread::sleep_for(1s);
+				std::vector<Config> all;
+				std::string         ignore;
+				if (Configs(all, ignore) && std::any_of(all.begin(), all.end(), [&](const Config& c) {
+						return c.obj && c.obj->GetTypeInfo() && target.script == c.obj->GetTypeInfo()->GetName();
+					})) {
+					Forget(target.modName);
+					a_result = (started ? "started the quest; " : "") + std::string("the MCM \"") + target.modName + "\" is listed now";
+					return true;
+				}
+			}
+		}
+		a_result = (started ? "started the quest, but " : "") + std::string("SkyUI has not listed \"") + target.modName +
+		           "\" after 40 seconds: save and load the game, then check again";
+		return false;
+	}
+
 	bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm)
 	{
 		if (!a_vm) {
