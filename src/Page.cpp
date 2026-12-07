@@ -73,11 +73,11 @@ namespace Page
 		// ---------------------------------------------------------------- how the page looks (MorasBlackBook.ini)
 		struct Look
 		{
-			float       bg[3] = { 0.0f, 0.0f, 0.0f };          // black
-			float       text[3] = { 0.62f, 0.82f, 1.0f };      // light blue: reads well on black
-			float       you[3] = { 0.55f, 0.9f, 0.55f };       // "You:"
-			float       mora[3] = { 1.0f, 0.82f, 0.4f };       // "Mora:"
-			float       opacity = 0.95f;
+			float       bg[3] = { 0.03f, 0.06f, 0.11f };       // midnight navy
+			float       text[3] = { 0.62f, 0.82f, 1.0f };      // light blue: Mora's words
+			float       you[3] = { 0.92f, 0.94f, 0.98f };      // soft white: your words
+			float       mora[3] = { 1.0f, 0.82f, 0.4f };       // the "Mora" label
+			float       opacity = 1.0f;                        // fully solid
 			float       scale = 1.0f;                          // text size
 			std::string font;                                  // a font file in Data\SKSE\Plugins\Fonts, "" = the menu's own
 		};
@@ -94,6 +94,7 @@ namespace Page
 			}
 			auto col = [&](const char* k, const float* c) { f << k << "=" << c[0] << "," << c[1] << "," << c[2] << "\n"; };
 			f << "; Mora's Black Book: how the chat page looks (also set on the page, under \"How it looks\")\n";
+			f << "look=2\n";
 			col("background", g_look.bg);
 			col("text", g_look.text);
 			col("you", g_look.you);
@@ -115,6 +116,8 @@ namespace Page
                     c[2] = std::clamp(d, 0.0f, 1.0f);
                 }
 			};
+			std::vector<std::pair<std::string, std::string>> keys;
+			int                                              version = 1;
 			for (std::string l; std::getline(f, l);) {
 				if (!l.empty() && l.back() == '\r') {
 					l.pop_back();
@@ -123,7 +126,16 @@ namespace Page
 				if (eq == std::string::npos || l[0] == ';') {
 					continue;
 				}
-				const auto k = l.substr(0, eq), v = l.substr(eq + 1);
+				keys.emplace_back(l.substr(0, eq), l.substr(eq + 1));
+				if (keys.back().first == "look") {
+					version = std::atoi(keys.back().second.c_str());
+				}
+			}
+			for (const auto& [k, v] : keys) {
+				// version 1 files carry the old see-through black look: keep only the text colour, size and font from them
+				if (version < 2 && (k == "background" || k == "opacity" || k == "you" || k == "mora")) {
+					continue;
+				}
 				if (k == "background") {
 					col(v, g_look.bg);
 				} else if (k == "text") {
@@ -355,6 +367,54 @@ namespace Page
 		}
 
 		im::ImVec4 V4(const float* c, float a = 1.0f) { return im::ImVec4(c[0], c[1], c[2], a); }
+		// a shade between the background (t = 0) and the text colour (t = 1), solid
+		im::ImVec4 Mix(float t)
+		{
+			return im::ImVec4(g_look.bg[0] + (g_look.text[0] - g_look.bg[0]) * t, g_look.bg[1] + (g_look.text[1] - g_look.bg[1]) * t,
+				g_look.bg[2] + (g_look.text[2] - g_look.bg[2]) * t, 1.0f);
+		}
+
+		// the typing box wraps long lines: when a line gets wider than the box, the last space in it becomes a line break
+		// (same length, so the cursor stays put). The breaks are turned back into spaces when the request is sent.
+		int WrapInput(im::ImGuiInputTextCallbackData* a_data)
+		{
+			const float width = *static_cast<const float*>(a_data->UserData);
+			if (width <= 0.0f || !a_data->Buf) {
+				return 0;
+			}
+			char* buf = a_data->Buf;
+			int   start = 0;
+			while (start <= a_data->BufTextLen) {
+				int end = start;
+				while (end < a_data->BufTextLen && buf[end] != '\n') {
+					++end;
+				}
+				if (im::CalcTextSize(buf + start, buf + end).x > width) {
+					// the longest start of the line that still fits
+					int lo = start, hi = end;
+					while (lo < hi) {
+						const int mid = (lo + hi + 1) / 2;
+						if (im::CalcTextSize(buf + start, buf + mid).x <= width) {
+							lo = mid;
+						} else {
+							hi = mid - 1;
+						}
+					}
+					int space = lo;
+					while (space > start && buf[space] != ' ') {
+						--space;
+					}
+					if (space > start && buf[space] == ' ') {
+						buf[space] = '\n';
+						a_data->BufDirty = true;
+						start = space + 1;
+						continue;
+					}
+				}
+				start = end + 1;
+			}
+			return 0;
+		}
 
 		// ---------------------------------------------------------------- what the AI is told
 		std::string SystemPrompt()
@@ -1154,12 +1214,10 @@ namespace Page
 			}
 			bool changed = false;
 			changed |= im::ColorEdit3("Background", g_look.bg);
-			changed |= im::ColorEdit3("Text", g_look.text);
-			changed |= im::ColorEdit3("\"You:\" label", g_look.you);
-			changed |= im::ColorEdit3("\"Mora:\" label", g_look.mora);
-			im::SetNextItemWidth(im::GetFontSize() * 12.0f);
-			changed |= im::SliderFloat("Background strength", &g_look.opacity, 0.3f, 1.0f, "%.2f");
-			Help("1.00 = fully solid. Lower lets the game show through.");
+			changed |= im::ColorEdit3("Mora's text", g_look.text);
+			Help("Also sets the shades of the boxes, buttons and borders.");
+			changed |= im::ColorEdit3("Your text", g_look.you);
+			changed |= im::ColorEdit3("\"Mora\" label", g_look.mora);
 			im::SetNextItemWidth(im::GetFontSize() * 12.0f);
 			changed |= im::SliderFloat("Text size", &g_look.scale, 0.6f, 2.5f, "%.2f");
 			// the font: one the menu has loaded, or a Windows font copied for the next start
@@ -1281,12 +1339,39 @@ namespace Page
 			const bool   ready = AiSource::Build(0, settings, why);
 
 			// the whole page on its own background, so the game behind does not make the text hard to read
-			const im::ImVec4 bg = V4(g_look.bg, g_look.opacity);
-			const im::ImVec4 frame(std::min(g_look.bg[0] + 0.12f, 1.0f), std::min(g_look.bg[1] + 0.12f, 1.0f), std::min(g_look.bg[2] + 0.14f, 1.0f), std::max(g_look.opacity, 0.85f));
-			im::PushStyleColor(im::ImGuiCol_ChildBg, bg);
-			im::PushStyleColor(im::ImGuiCol_Text, V4(g_look.text));
-			im::PushStyleColor(im::ImGuiCol_FrameBg, frame);
-			im::BeginChild("##mbbpage", im::ImVec2(0, 0), 0, 0);
+			// all solid: shades between the background and the text colour, so a colour picked by the player still matches
+			const std::pair<int, im::ImVec4> colours[] = {
+				{ im::ImGuiCol_ChildBg, V4(g_look.bg) },
+				{ im::ImGuiCol_PopupBg, Mix(0.08f) },
+				{ im::ImGuiCol_Text, V4(g_look.text) },
+				{ im::ImGuiCol_TextDisabled, Mix(0.55f) },
+				{ im::ImGuiCol_FrameBg, Mix(0.12f) },
+				{ im::ImGuiCol_FrameBgHovered, Mix(0.16f) },
+				{ im::ImGuiCol_FrameBgActive, Mix(0.20f) },
+				{ im::ImGuiCol_Border, Mix(0.45f) },
+				{ im::ImGuiCol_Button, Mix(0.18f) },
+				{ im::ImGuiCol_ButtonHovered, Mix(0.30f) },
+				{ im::ImGuiCol_ButtonActive, Mix(0.42f) },
+				{ im::ImGuiCol_Header, Mix(0.14f) },
+				{ im::ImGuiCol_HeaderHovered, Mix(0.24f) },
+				{ im::ImGuiCol_HeaderActive, Mix(0.34f) },
+				{ im::ImGuiCol_CheckMark, V4(g_look.text) },
+				{ im::ImGuiCol_SliderGrab, Mix(0.6f) },
+				{ im::ImGuiCol_Separator, Mix(0.35f) },
+				{ im::ImGuiCol_ScrollbarBg, Mix(0.06f) },
+				{ im::ImGuiCol_ScrollbarGrab, Mix(0.32f) },
+			};
+			for (const auto& [idx, c] : colours) {
+				im::PushStyleColor(idx, c);
+			}
+			im::PushStyleVar(im::ImGuiStyleVar_ChildRounding, 6.0f);
+			im::PushStyleVar(im::ImGuiStyleVar_ChildBorderSize, 1.0f);
+			im::PushStyleVar(im::ImGuiStyleVar_FrameRounding, 5.0f);
+			im::PushStyleVar(im::ImGuiStyleVar_FrameBorderSize, 1.0f);
+			im::PushStyleVar(im::ImGuiStyleVar_FramePadding, im::ImVec2(10.0f, 6.0f));
+			im::PushStyleVar(im::ImGuiStyleVar_WindowPadding, im::ImVec2(12.0f, 10.0f));
+			constexpr int kStyleVars = 6;
+			im::BeginChild("##mbbpage", im::ImVec2(0, 0), im::ImGuiChildFlags_AlwaysUseWindowPadding, 0);
 			im::SetWindowFontScale(g_look.scale);
 			// a font of our own, only when the menu really switched to it (so the pop below matches)
 			bool fontPushed = false;
@@ -1314,9 +1399,10 @@ namespace Page
 			im::Separator();
 
 			// the conversation
-			const float inputH = im::GetFontSize() * 4.0f;
-			const float barH = im::GetFrameHeightWithSpacing() * 2.4f;
-			im::BeginChild("##mbbchat", im::ImVec2(0, -(inputH + barH)), im::ImGuiChildFlags_Border, 0);
+			const float inputH = im::GetFontSize() * 4.5f;
+			const float barH = im::GetFrameHeightWithSpacing() * 2.6f;
+			im::PushStyleColor(im::ImGuiCol_ChildBg, Mix(0.07f));
+			im::BeginChild("##mbbchat", im::ImVec2(0, -(inputH + barH)), im::ImGuiChildFlags_Border | im::ImGuiChildFlags_AlwaysUseWindowPadding, 0);
 			im::SetWindowFontScale(g_look.scale);
 			chat.read([](const std::vector<ai::Message>& a_msgs) {
 				if (a_msgs.empty()) {
@@ -1329,15 +1415,20 @@ namespace Page
 				for (const auto& m : a_msgs) {
 					switch (m.role) {
 					case ai::Message::Role::kUser:
-						im::TextColored(V4(g_look.you), "%s", "You:");
+						im::Spacing();
+						im::TextColored(Mix(0.55f), "%s", "You");
+						im::PushStyleColor(im::ImGuiCol_Text, V4(g_look.you));
 						im::TextWrapped("%s", m.text.c_str());
+						im::PopStyleColor();
 						im::Spacing();
 						break;
 					case ai::Message::Role::kAssistant:
 						if (!m.text.empty()) {
-							im::TextColored(V4(g_look.mora), "%s", "Mora:");
+							im::Spacing();
+							im::TextColored(V4(g_look.mora), "%s", "Mora");
 							im::TextWrapped("%s", m.text.c_str());
 							im::Spacing();
+							im::Separator();
 						}
 						break;
 					case ai::Message::Role::kTool:
@@ -1358,6 +1449,7 @@ namespace Page
 				im::SetScrollHereY(1.0f);
 			}
 			im::EndChild();
+			im::PopStyleColor();
 
 			// a change waiting for the OK
 			const auto ap = chat.approval();
@@ -1382,12 +1474,26 @@ namespace Page
 			}
 
 			// the request
-			im::InputTextMultiline("##mbbinput", g_input, sizeof(g_input), im::ImVec2(-1, inputH), 0);
+			// Enter sends; Shift+Enter starts a new line (ImGui: with CtrlEnterForNewLine plain Enter "validates", without it a new line)
+			static bool refocus = false;
+			if (refocus) {
+				im::SetKeyboardFocusHere(0);
+				refocus = false;
+			}
+			const bool shift = im::IsKeyDown(im::ImGuiKey_LeftShift) || im::IsKeyDown(im::ImGuiKey_RightShift);
+			float      wrapWidth = im::GetContentRegionAvail().x - 2.0f * 10.0f - im::GetFontSize() * 1.5f;
+			const bool entered = im::InputTextMultiline("##mbbinput", g_input, sizeof(g_input), im::ImVec2(-1, inputH),
+				im::ImGuiInputTextFlags_CallbackEdit | (shift ? 0 : (im::ImGuiInputTextFlags_EnterReturnsTrue | im::ImGuiInputTextFlags_CtrlEnterForNewLine)),
+				WrapInput, &wrapWidth);
+			if (entered) {
+				refocus = true;  // Enter ends the typing; put the cursor back for the next request
+			}
 			const bool canSend = ready && !chat.busy() && g_input[0] != '\0';
 			im::BeginDisabled(!canSend);
-			if (im::Button("Send")) {
+			if ((im::Button("Send") || entered) && canSend) {
 				std::string text = g_input;
 				g_input[0] = '\0';
+				std::replace(text.begin(), text.end(), '\n', ' ');
 				settings.askBeforeChanges = AiSource::AskBeforeChanges();
 				chat.settings() = settings;
 				chat.send(text, [] { return SystemPrompt(); });
@@ -1412,7 +1518,8 @@ namespace Page
 				im::PopFont();
 			}
 			im::EndChild();
-			im::PopStyleColor(3);
+			im::PopStyleVar(kStyleVars);
+			im::PopStyleColor(static_cast<int>(std::size(colours)));
 
 			// other mods' F1 pages, read or changed for the AI (an invisible strip at the bottom)
 			F1::OnFrame();
