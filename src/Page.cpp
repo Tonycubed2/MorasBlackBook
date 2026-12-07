@@ -8,6 +8,15 @@
 #include "Stats.h"
 #include "Util.h"
 
+#include <objidl.h>
+// GDI+ wants min / max, which NOMINMAX takes away
+namespace Gdiplus
+{
+	using std::max;
+	using std::min;
+}
+#include <gdiplus.h>
+
 #include "core/Json.h"
 #include "gui/Ai.h"
 #include "gui/Net.h"
@@ -215,6 +224,115 @@ namespace Page
 			}
 			std::sort(list.begin(), list.end(), [](const WinFont& a, const WinFont& b) { return Util::Lower(a.name) < Util::Lower(b.name); });
 			return list;
+		}
+
+		// ---------------------------------------------------------------- font preview
+		// The menu cannot draw with a font it did not load at game start, so the preview is a picture: Windows (GDI+) draws
+		// a sample line in that font into a PNG in the temp folder, and the menu shows the PNG (its LoadTexture).
+		std::mutex  g_previewLock;
+		std::string g_previewWanted;  // the PNG being made / shown
+		std::string g_previewReady;   // made, waiting to be shown
+		std::string g_previewError;
+		std::atomic<bool> g_previewBusy{ false };
+
+		bool PngEncoder(CLSID& a_clsid)
+		{
+			UINT num = 0, size = 0;
+			Gdiplus::GetImageEncodersSize(&num, &size);
+			if (!size) {
+				return false;
+			}
+			std::vector<BYTE> buf(size);
+			auto*             codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+			Gdiplus::GetImageEncoders(num, size, codecs);
+			for (UINT i = 0; i < num; ++i) {
+				if (std::wstring(codecs[i].MimeType) == L"image/png") {
+					a_clsid = codecs[i].Clsid;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// draws the sample; empty string = done, else why not
+		std::string DrawPreview(const std::filesystem::path& a_font, const std::filesystem::path& a_png, const float* a_text, const float* a_bg)
+		{
+			static ULONG_PTR token = 0;
+			static std::once_flag once;
+			std::call_once(once, [] {
+				Gdiplus::GdiplusStartupInput in;
+				Gdiplus::GdiplusStartup(&token, &in, nullptr);
+			});
+			Gdiplus::PrivateFontCollection pfc;
+			if (pfc.AddFontFile(a_font.c_str()) != Gdiplus::Ok || pfc.GetFamilyCount() < 1) {
+				return "Windows could not open this font file";
+			}
+			Gdiplus::FontFamily family;
+			int                 found = 0;
+			pfc.GetFamilies(1, &family, &found);
+			int style = Gdiplus::FontStyleRegular;
+			for (int st : { Gdiplus::FontStyleRegular, Gdiplus::FontStyleBold, Gdiplus::FontStyleItalic, Gdiplus::FontStyleBoldItalic }) {
+				if (family.IsStyleAvailable(st)) {
+					style = st;
+					break;
+				}
+			}
+			Gdiplus::Font   fontBig(&family, 30.0f, style, Gdiplus::UnitPixel);
+			Gdiplus::Font   fontSmall(&family, 22.0f, style, Gdiplus::UnitPixel);
+			Gdiplus::Bitmap bmp(760, 96, PixelFormat32bppARGB);
+			Gdiplus::Graphics g(&bmp);
+			auto            c = [](float v) { return static_cast<BYTE>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+			g.Clear(Gdiplus::Color(255, c(a_bg[0]), c(a_bg[1]), c(a_bg[2])));
+			g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+			Gdiplus::SolidBrush brush(Gdiplus::Color(255, c(a_text[0]), c(a_text[1]), c(a_text[2])));
+			g.DrawString(L"Mora's Black Book: hide my helmet, please.", -1, &fontBig, Gdiplus::PointF(10.0f, 8.0f), &brush);
+			g.DrawString(L"ABCDEFGHIJKLM abcdefghijklm 0123456789 !?", -1, &fontSmall, Gdiplus::PointF(10.0f, 54.0f), &brush);
+			CLSID png{};
+			if (!PngEncoder(png)) {
+				return "Windows has no PNG writer";
+			}
+			std::error_code ec;
+			std::filesystem::create_directories(a_png.parent_path(), ec);
+			if (bmp.Save(a_png.c_str(), &png, nullptr) != Gdiplus::Ok) {
+				return "could not write the preview picture";
+			}
+			return {};
+		}
+
+		void RequestPreview(const std::filesystem::path& a_font)
+		{
+			wchar_t tmp[MAX_PATH]{};
+			GetTempPathW(MAX_PATH, tmp);
+			char col[32];
+			std::snprintf(col, sizeof(col), "%02X%02X%02X%02X%02X%02X", static_cast<int>(g_look.text[0] * 255), static_cast<int>(g_look.text[1] * 255),
+				static_cast<int>(g_look.text[2] * 255), static_cast<int>(g_look.bg[0] * 255), static_cast<int>(g_look.bg[1] * 255), static_cast<int>(g_look.bg[2] * 255));
+			const auto png = std::filesystem::path(tmp) / L"MorasBlackBook" / (a_font.stem().wstring() + L"_" + Util::Wide(col) + L".png");
+			{
+				std::scoped_lock l(g_previewLock);
+				if (g_previewWanted == png.string()) {
+					return;
+				}
+				g_previewWanted = png.string();
+				g_previewReady.clear();
+				g_previewError.clear();
+			}
+			std::error_code ec;
+			if (std::filesystem::exists(png, ec)) {
+				std::scoped_lock l(g_previewLock);
+				g_previewReady = png.string();
+				return;
+			}
+			float text[3] = { g_look.text[0], g_look.text[1], g_look.text[2] };
+			float bg[3] = { g_look.bg[0], g_look.bg[1], g_look.bg[2] };
+			g_previewBusy = true;
+			std::thread([a_font, png, text, bg] {
+				const auto err = DrawPreview(a_font, png, text, bg);
+				std::scoped_lock l(g_previewLock);
+				if (g_previewWanted == png.string()) {
+					(err.empty() ? g_previewReady : g_previewError) = err.empty() ? png.string() : err;
+				}
+				g_previewBusy = false;
+			}).detach();
 		}
 
 		// copies a Windows font into Mora's own MO2 folder (SKSE\Plugins\Fonts), or else into the game's Data folder
@@ -1094,12 +1212,34 @@ namespace Page
 					const auto& f = win[static_cast<std::size_t>(i)];
 					if (im::Selectable((f.name + "##" + std::to_string(i)).c_str(), picked == i)) {
 						picked = i;
+						RequestPreview(f.path);
 					}
 				}
 				if (shown.empty()) {
 					im::TextDisabled("%s", "no font matches");
 				}
 				im::EndChild();
+				// what the picked font looks like
+				{
+					std::string ready, error;
+					{
+						std::scoped_lock l(g_previewLock);
+						ready = g_previewReady;
+						error = g_previewError;
+					}
+					if (!ready.empty()) {
+						if (auto tex = SKSEMenuFramework::LoadTexture(ready)) {
+							const float w = im::GetFontSize() * 24.0f;
+							im::Image(tex, im::ImVec2(w, w * 96.0f / 760.0f));
+						}
+					} else if (!error.empty()) {
+						im::TextColored(kRed, "%s", ("No preview: " + error).c_str());
+					} else if (g_previewBusy) {
+						im::TextDisabled("%s", "Drawing a preview...");
+					} else {
+						im::TextDisabled("%s", "Click a font to see what it looks like.");
+					}
+				}
 				const bool can = picked >= 0 && picked < static_cast<int>(win.size());
 				im::BeginDisabled(!can);
 				if (im::Button("Copy this font")) {
