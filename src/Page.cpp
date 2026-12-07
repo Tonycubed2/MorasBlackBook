@@ -151,9 +151,9 @@ namespace Page
 			return {
 				{ "f1_list", "The F1 menu (SKSE Menu Framework). No arguments: the list of pages with how many options each has. "
 							 "With search and/or page: the matching options with their ids.",
-					R"J({"type":"object","properties":{"page":{"type":"string","description":"only pages whose path contains this"},"search":{"type":"string","description":"words separated by commas: options whose label, section or page contains any of them (not case-sensitive), e.g. "helmet, helm, hood, head""}}})J" },
+					R"J({"type":"object","properties":{"page":{"type":"string","description":"only pages whose path contains this"},"search":{"type":"string","description":"words separated by commas: options whose label, section or page contains any of them (not case-sensitive), e.g. 'helmet, helm, hood, head'"}}})J" },
 				{ "mcm_search", "Search every MCM menu at once: mod names, page names, option texts and values. Matches any of the words.",
-					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"several words and synonyms, e.g. ["helmet","helm","hood","headgear","hat"]"}},"required":["words"]})J" },
+					R"J({"type":"object","properties":{"words":{"type":"array","items":{"type":"string"},"description":"several words and synonyms, e.g. helmet, helm, hood, headgear, hat"}},"required":["words"]})J" },
 				{ "f1_set", "Change one F1 option by its id from f1_list (buttons: value \"\" presses it).",
 					R"J({"type":"object","properties":{"id":{"type":"integer"},"value":{"type":"string","description":"on/off, a number, a choice, a text, [1, 2, 3] for several numbers, #RRGGBB"},"why":{"type":"string","description":"one plain sentence for the player: what this changes"}},"required":["id","value"]})J" },
 				{ "mcm_list", "The mods that have an MCM menu, with their pages.",
