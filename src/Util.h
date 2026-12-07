@@ -73,19 +73,89 @@ namespace Util
 		return s;
 	}
 
-	// MCM texts are often translation keys ("$HT_ModName"): the game shows them through its translation files
-	// (Interface\Translations\<mod>_<LANGUAGE>.txt). This gives the text the player sees; anything else comes back as it is.
+	// MCM texts are often translation keys ("$_HT_Title"): the game shows them through the mods' translation files,
+	// Data\Interface\Translations\<mod>_<LANGUAGE>.txt (UTF-16, "key<TAB>text" per line). They are read here once,
+	// from the files themselves: the game's own translator is not touched (ScaleformTranslation++ and the like replace
+	// it, so its memory layout is not known). Files packed inside a BSA are not read; their keys stay as they are.
+	inline const std::unordered_map<std::string, std::string>& Translations()
+	{
+		static std::unordered_map<std::string, std::string> map;
+		static std::once_flag                               once;
+		std::call_once(once, [] {
+			std::string lang = "ENGLISH";
+			if (auto* ini = RE::INISettingCollection::GetSingleton()) {
+				if (auto* set = ini->GetSetting("sLanguage:General"); set && set->GetType() == RE::Setting::Type::kString && set->data.s && *set->data.s) {
+					lang = set->data.s;
+				}
+			}
+			for (auto& c : lang) {
+				c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+			}
+			const std::string     suffix = "_" + lang + ".TXT";
+			std::error_code       ec;
+			std::vector<std::filesystem::path> files, fallback;
+			for (std::filesystem::directory_iterator it(std::filesystem::path("Data") / "Interface" / "Translations", ec), end; !ec && it != end; it.increment(ec)) {
+				std::string name = it->path().filename().string();
+				std::string up = name;
+				for (auto& c : up) {
+					c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+				}
+				if (up.size() > suffix.size() && up.ends_with(suffix)) {
+					files.push_back(it->path());
+				} else if (up.ends_with("_ENGLISH.TXT")) {
+					fallback.push_back(it->path());
+				}
+			}
+			auto load = [](const std::filesystem::path& a_file, bool a_overwrite) {
+				std::ifstream f(a_file, std::ios::binary);
+				std::string   raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+				if (raw.size() < 2) {
+					return;
+				}
+				std::wstring w;
+				std::size_t  i = 0;
+				if (static_cast<unsigned char>(raw[0]) == 0xFF && static_cast<unsigned char>(raw[1]) == 0xFE) {
+					i = 2;
+				}
+				for (; i + 1 < raw.size(); i += 2) {
+					w += static_cast<wchar_t>(static_cast<unsigned char>(raw[i]) | (static_cast<unsigned char>(raw[i + 1]) << 8));
+				}
+				std::size_t pos = 0;
+				while (pos < w.size()) {
+					auto eol = w.find(L'\n', pos);
+					if (eol == std::wstring::npos) {
+						eol = w.size();
+					}
+					std::wstring line = w.substr(pos, eol - pos);
+					pos = eol + 1;
+					if (!line.empty() && line.back() == L'\r') {
+						line.pop_back();
+					}
+					const auto tab = line.find(L'\t');
+					if (tab == std::wstring::npos || tab == 0 || line[0] != L'$') {
+						continue;
+					}
+					auto key = Utf8(line.substr(0, tab).c_str());
+					auto text = Utf8(line.substr(tab + 1).c_str());
+					if (a_overwrite || !map.contains(key)) {
+						map[std::move(key)] = std::move(text);
+					}
+				}
+			};
+			for (const auto& f : files) {
+				load(f, true);
+			}
+			for (const auto& f : fallback) {
+				load(f, false);  // a mod without a file in the game's language: its English text
+			}
+			spdlog::info("Translations: {} texts from {} files ({})", map.size(), files.size() + fallback.size(), lang);
+		});
+		return map;
+	}
+
 	inline std::string Translate(const std::string& a_s)
 	{
 		if (a_s.size() < 2 || a_s[0] != '$') {
-			return a_s;
-		}
-		auto* mgr = RE::BSScaleformManager::GetSingleton();
-		if (!mgr || !mgr->loader) {
-			return a_s;
-		}
-		auto translator = mgr->loader->GetState<RE::BSScaleformTranslator>(RE::GFxState::StateType::kTranslator);
-		if (!translator) {
 			return a_s;
 		}
 		// a key can carry a value after it: "$Key{value}"
@@ -94,13 +164,13 @@ namespace Util
 			tail = key.substr(b);
 			key.resize(b);
 		}
-		auto& map = translator->translator.translationMap;
-		auto  it = map.find(RE::BSFixedStringW(Wide(key).c_str()));
-		if (it == map.end()) {
+		const auto& map = Translations();
+		const auto  it = map.find(key);
+		if (it == map.end() || it->second.empty()) {
 			return a_s;
 		}
-		auto text = Utf8(it->second.c_str());
-		if (!tail.empty() && tail.size() >= 2 && tail.back() == '}') {
+		auto text = it->second;
+		if (tail.size() >= 2 && tail.back() == '}') {
 			const auto value = tail.substr(1, tail.size() - 2);
 			if (const auto p = text.find("{}"); p != std::string::npos) {
 				text.replace(p, 2, value);
@@ -108,7 +178,7 @@ namespace Util
 				text += " " + value;
 			}
 		}
-		return text.empty() ? a_s : text;
+		return text;
 	}
 
 	inline std::string Num(double a_v)
