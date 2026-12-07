@@ -1,0 +1,5 @@
+Version 2
+New: Mora knows every console command, read live from your game (including commands that SKSE plugins add), with their parameters and help text.
+New: Mora can run console commands for you, exactly as if you typed them in the console, and tells you what the console printed. Each one waits for your OK.
+New: console commands in Mora's replies show in boxes with a Copy button; every reply has a Copy reply button.
+Mora will not run qqq or quitgame: save first and quit yourself.

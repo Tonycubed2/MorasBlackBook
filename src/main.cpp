@@ -40,7 +40,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{9,0,0,0},
+	.Version = REL::Version{2,0,0,0},
 	.Name = "MorasBlackBook"sv,
 	.Author = "tonycubed2"sv,
 	.StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -58,7 +58,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
 	SetupLog();
-	spdlog::info("Mora's Black Book version 9 - game {}", REL::Module::get().version().string());
+	spdlog::info("Mora's Black Book version 2 - game {}", REL::Module::get().version().string());
 
 	// as early as possible: the pages other mods add to the F1 menu from now on are recorded
 	F1::InstallEarly();
