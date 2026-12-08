@@ -1,4 +1,2 @@
-Version 3
-Fixed: the console's replies to commands Mora runs were not shown. Mora now catches what the console prints and shows it under each command in the chat (and still gives it to the AI).
-Fixed: commands such as getav, getpos and getglobalvalue printed nothing when Mora ran them. Mora now runs commands in console mode, the same as when you type them.
-When a command prints no reply, the chat says so.
+Version 4
+Fixed: crash to desktop when Mora looked up console commands. Some entries in the game's command table hold broken pointers (unused slots); Mora now checks every entry before reading it and skips the broken ones.

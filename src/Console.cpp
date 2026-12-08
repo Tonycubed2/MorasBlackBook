@@ -39,7 +39,56 @@ namespace Console
 			};
 		}
 
-		std::string Str(const char* a_s) { return a_s ? std::string(a_s) : std::string(); }
+		// The command table holds raw pointers set by the game and by plugins; some entries (unused slots, entries past
+		// the end of a table that is shorter in this game version) hold junk such as 0xA. Every read goes through these,
+		// so a bad pointer only skips that entry instead of crashing the game.
+		bool ReadMem(const void* a_src, void* a_dst, std::size_t a_size)
+		{
+			if (reinterpret_cast<std::uintptr_t>(a_src) < 0x10000) {
+				return false;
+			}
+			__try {
+				std::memcpy(a_dst, a_src, a_size);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		bool ReadCStr(const char* a_src, char* a_out, std::size_t a_cap)
+		{
+			a_out[0] = '\0';
+			if (reinterpret_cast<std::uintptr_t>(a_src) < 0x10000) {
+				return false;
+			}
+			__try {
+				std::size_t i = 0;
+				for (; i + 1 < a_cap && a_src[i]; ++i) {
+					a_out[i] = a_src[i];
+				}
+				a_out[i] = '\0';
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				a_out[0] = '\0';
+				return false;
+			}
+		}
+
+		// "" for a null, unreadable or non-text pointer
+		std::string Str(const char* a_s)
+		{
+			char buf[1024];
+			if (!a_s || !ReadCStr(a_s, buf, sizeof(buf))) {
+				return {};
+			}
+			for (const char* c = buf; *c; ++c) {
+				const auto u = static_cast<unsigned char>(*c);
+				if (u < 0x20 && u != '\n' && u != '\t' && u != '\r') {
+					return {};
+				}
+			}
+			return buf;
+		}
 
 		// What the console prints while Mora runs a line. ConsoleLog::VPrint is hooked (MinHook, like the F1 hooks); during
 		// Run, on the thread that runs the line, every printed line is copied here before the game's own VPrint shows it.
@@ -104,8 +153,11 @@ namespace Console
 				continue;
 			}
 			for (std::uint32_t i = 0; i < t.count; ++i) {
-				const auto& f = t.first[i];
-				const auto  name = Str(f.functionName);
+				RE::SCRIPT_FUNCTION f;
+				if (!ReadMem(t.first + i, &f, sizeof(f))) {
+					break;  // past the readable end of the table
+				}
+				const auto name = Str(f.functionName);
 				if (name.empty() || !seen.insert(Util::Lower(name)).second) {
 					continue;
 				}
@@ -132,12 +184,21 @@ namespace Console
 				if (f.referenceFunction) {
 					out += " [needs a reference: player.<cmd>, <refid>.<cmd> or the selected one]";
 				}
-				if (f.numParams && f.params) {
-					out += "  params:";
-					for (std::uint16_t p = 0; p < f.numParams; ++p) {
-						const auto& prm = f.params[p];
-						out += std::string(" <") + (prm.paramName ? prm.paramName : "?") + ": " +
-						       ParamName(static_cast<std::uint32_t>(prm.paramType.get())) + (prm.optional ? ", optional" : "") + ">";
+				if (f.numParams && f.numParams <= 32 && f.params) {
+					std::string params;
+					bool        good = true;
+					for (std::uint16_t p = 0; p < f.numParams && good; ++p) {
+						RE::SCRIPT_PARAMETER prm;
+						if (!ReadMem(f.params + p, &prm, sizeof(prm))) {
+							good = false;
+							break;
+						}
+						auto pname = Str(prm.paramName);
+						params += " <" + (pname.empty() ? std::string("?") : pname) + ": " +
+						          ParamName(static_cast<std::uint32_t>(prm.paramType.get())) + (prm.optional ? ", optional" : "") + ">";
+					}
+					if (good) {
+						out += "  params:" + params;
 					}
 				}
 				if (!help.empty()) {
