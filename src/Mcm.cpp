@@ -167,6 +167,81 @@ namespace Mcm
 			std::vector<std::string> pagesShown;  // what the player sees
 		};
 
+		// Menu Maid 2 (Nexus 67556) replaces SkyUI's SKI_ConfigManager script: while it is "hired", an MCM registers with
+		// MenuMaid2.dll (MenuMaid2.RegisterMod) and SkyUI's own _modConfigs / _modNames only hold what Menu Maid syncs
+		// into them (SyncConfigs: the current page of its own list, at most 128). So with Menu Maid an MCM can work and
+		// show in the menu while it is not in SkyUI's lists. Such an MCM still got a config id from RegisterMod (an index,
+		// or MenuMaid2.PluginsAmount() past 128), while an MCM that really failed to register keeps -1.
+		bool MenuMaid() { return GetModuleHandleW(L"MenuMaid2.dll") != nullptr; }
+
+		// MCM scripts attached to quests that registered (config id >= 0) but are not in SkyUI's lists; main thread only
+		void AddMenuMaidConfigs(std::vector<Config>& a_out)
+		{
+			auto* vm = VM::GetSingleton();
+			auto* dh = RE::TESDataHandler::GetSingleton();
+			if (!vm || !dh) {
+				return;
+			}
+			auto* policy = vm->GetObjectHandlePolicy();
+			if (!policy) {
+				return;
+			}
+			std::set<const RE::BSScript::Object*> have;
+			for (const auto& c : a_out) {
+				have.insert(c.obj.get());
+			}
+			for (auto* q : dh->GetFormArray<RE::TESQuest>()) {
+				if (!q) {
+					continue;
+				}
+				const auto       h = policy->GetHandleForObject(RE::FormType::Quest, q);
+				std::vector<Obj> objs;
+				{
+					RE::BSSpinLockGuard guard(vm->attachedScriptsLock);
+					if (auto it = vm->attachedScripts.find(h); it != vm->attachedScripts.end()) {
+						for (auto& a : it->second) {
+							if (auto* o = a.get()) {
+								objs.emplace_back(o);
+							}
+						}
+					}
+				}
+				for (auto& o : objs) {
+					if (have.contains(o.get())) {
+						continue;
+					}
+					bool base = false;
+					for (auto* t = o->GetTypeInfo(); t; t = t->GetParent()) {
+						if (t->GetName() && Util::Lower(t->GetName()) == "ski_configbase") {
+							base = true;
+							break;
+						}
+					}
+					if (!base) {
+						continue;
+					}
+					const auto* id = o->GetVariable("_configID");
+					if (!id || id->GetSInt() < 0) {
+						continue;  // never registered: a broken MCM, mcm_missing reports it
+					}
+					const auto* name = o->GetProperty("ModName");
+					if (!name || !name->IsString() || std::string(name->GetString()).empty()) {
+						continue;
+					}
+					Config c;
+					c.obj = o;
+					c.name = name->GetString();
+					c.pages = StringArray(o->GetProperty("Pages"));
+					c.shown = Util::Translate(c.name);
+					for (const auto& pg : c.pages) {
+						c.pagesShown.push_back(Util::Translate(pg));
+					}
+					have.insert(o.get());
+					a_out.push_back(std::move(c));
+				}
+			}
+		}
+
 		bool Configs(std::vector<Config>& a_out, std::string& a_error)
 		{
 			Obj mgr;
@@ -203,6 +278,9 @@ namespace Mcm
 					}
 					a_out.push_back(std::move(c));
 				}
+				if (MenuMaid()) {
+					AddMenuMaidConfigs(a_out);
+				}
 			});
 			if (a_out.empty()) {
 				a_error = "no MCM menus are registered yet (they register a little after a save loads)";
@@ -215,7 +293,7 @@ namespace Mcm
 				for (const auto& c : a_out) {
 					list += "\n  " + c.name + (c.shown != c.name ? " = " + c.shown : "") + " (" + std::to_string(c.pages.size()) + " pages)";
 				}
-				spdlog::info("MCM: {} menus registered with SkyUI:{}", a_out.size(), list);
+				spdlog::info("MCM: {} menus registered{}:{}", a_out.size(), MenuMaid() ? " (SkyUI and Menu Maid 2)" : " with SkyUI", list);
 			}
 			return true;
 		}

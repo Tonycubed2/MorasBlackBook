@@ -1,3 +1,2 @@
-Version 5
-Fixed: Mora read the console command lists with the wrong lengths. It now reads each list up to its own end marker (checked against the 1.6.1170 game: 439 console commands, 736 script commands), so it sees every command and nothing past the end.
-A command entry that another mod changed badly is skipped, and MorasBlackBook.log names the DLL that changed it.
+Version 6
+New: works with Menu Maid 2 (MCM manager). With Menu Maid, MCM menus register with Menu Maid instead of SkyUI's own list, so Mora missed them and wrongly said their MCM was broken (for example Nether's Follower Framework). Mora now finds every MCM that registered with Menu Maid, including ones on other Menu Maid pages and hidden ones, and only reports an MCM as broken when it really failed to register.
