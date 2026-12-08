@@ -1,2 +1,3 @@
-Version 4
-Fixed: crash to desktop when Mora looked up console commands. Some entries in the game's command table hold broken pointers (unused slots); Mora now checks every entry before reading it and skips the broken ones.
+Version 5
+Fixed: Mora read the console command lists with the wrong lengths. It now reads each list up to its own end marker (checked against the 1.6.1170 game: 439 console commands, 736 script commands), so it sees every command and nothing past the end.
+A command entry that another mod changed badly is skipped, and MorasBlackBook.log names the DLL that changed it.

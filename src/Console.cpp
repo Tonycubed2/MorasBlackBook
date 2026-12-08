@@ -32,10 +32,12 @@ namespace Console
 
 		std::vector<Table> Tables()
 		{
-			using C = RE::SCRIPT_FUNCTION::Commands;
+			// Each table ends with an entry whose name is empty or "ADD NEW FUNCTIONS BEFORE THIS ONE!!!" (checked in the
+			// 1.6.1170 exe: 439 console commands, 736 script commands; right after the console table comes other data).
+			// The walk stops there; 1000 is only a safety cap.
 			return {
-				{ RE::SCRIPT_FUNCTION::GetFirstConsoleCommand(), C::kConsoleCommandsEnd - C::kConsoleOpBase, "console" },
-				{ RE::SCRIPT_FUNCTION::GetFirstScriptCommand(), C::kScriptCommandsEnd - C::kScriptOpBase, "script/console" },
+				{ RE::SCRIPT_FUNCTION::GetFirstConsoleCommand(), 1000, "console" },
+				{ RE::SCRIPT_FUNCTION::GetFirstScriptCommand(), 1000, "script/console" },
 			};
 		}
 
@@ -75,6 +77,19 @@ namespace Console
 		}
 
 		// "" for a null, unreadable or non-text pointer
+		// which DLL a code address belongs to (for the log: names the plugin that changed a command)
+		std::string ModuleOf(const void* a_addr)
+		{
+			HMODULE mod = nullptr;
+			if (!a_addr || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+							   static_cast<LPCWSTR>(a_addr), &mod)) {
+				return "unknown";
+			}
+			wchar_t path[MAX_PATH]{};
+			GetModuleFileNameW(mod, path, MAX_PATH);
+			return std::filesystem::path(path).filename().string();
+		}
+
 		std::string Str(const char* a_s)
 		{
 			char buf[1024];
@@ -158,7 +173,25 @@ namespace Console
 					break;  // past the readable end of the table
 				}
 				const auto name = Str(f.functionName);
-				if (name.empty() || !seen.insert(Util::Lower(name)).second) {
+				if (name.empty() && f.functionName && !Str(f.shortName).empty()) {
+					// a broken name with other fields set: a plugin changed this entry badly
+				} else if (name.empty() || name.starts_with("ADD NEW FUNCTIONS")) {
+					break;  // the end of this table
+				}
+				// a field that does not point at readable text: skip the entry and say once, in the log, who changed it
+				const bool badShort = f.shortName && Str(f.shortName).empty();
+				const bool badHelp = f.helpString && Str(f.helpString).empty();
+				if (name.empty() || badShort || badHelp) {
+					static std::set<std::string> told;
+					const auto key = std::string(t.kind) + std::to_string(i);
+					if (told.insert(key).second) {
+						spdlog::warn("Console: skipped {} command #{} \"{}\": {}{}{}(its code is in {})", t.kind, i, name,
+							name.empty() ? "bad name pointer " : "", badShort ? "bad short-name pointer " : "",
+							badHelp ? "bad help-text pointer " : "", ModuleOf(reinterpret_cast<const void*>(f.executeFunction)));
+					}
+					continue;
+				}
+				if (!seen.insert(Util::Lower(name)).second) {
 					continue;
 				}
 				const auto shortName = Str(f.shortName);
@@ -194,6 +227,13 @@ namespace Console
 							break;
 						}
 						auto pname = Str(prm.paramName);
+						if (prm.paramName && pname.empty()) {
+							static std::set<std::string> told;
+							if (told.insert(name).second) {
+								spdlog::warn("Console: command \"{}\" has a bad parameter-name pointer {} (its code is in {})", name,
+									static_cast<const void*>(prm.paramName), ModuleOf(reinterpret_cast<const void*>(f.executeFunction)));
+							}
+						}
 						params += " <" + (pname.empty() ? std::string("?") : pname) + ": " +
 						          ParamName(static_cast<std::uint32_t>(prm.paramType.get())) + (prm.optional ? ", optional" : "") + ">";
 					}
