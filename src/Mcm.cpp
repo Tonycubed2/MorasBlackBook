@@ -167,14 +167,15 @@ namespace Mcm
 			std::vector<std::string> pagesShown;  // what the player sees
 		};
 
-		// Menu Maid 2 (Nexus 67556) replaces SkyUI's SKI_ConfigManager script: while it is "hired", an MCM registers with
-		// MenuMaid2.dll (MenuMaid2.RegisterMod) and SkyUI's own _modConfigs / _modNames only hold what Menu Maid syncs
-		// into them (SyncConfigs: the current page of its own list, at most 128). So with Menu Maid an MCM can work and
-		// show in the menu while it is not in SkyUI's lists. Such an MCM still got a config id from RegisterMod (an index,
-		// or MenuMaid2.PluginsAmount() past 128), while an MCM that really failed to register keeps -1.
+		// Menu Maid 2 (Nexus 67556) replaces SkyUI's SKI_ConfigManager script. SkyUI's own _modConfigs / _modNames then
+		// only hold what Menu Maid syncs into them (the page it shows, at most 128), and its RegisterMod answers -2 while
+		// the manager is in its BUSY state, which with Menu Maid it often is: in Tony's game 109 of 131 MCMs had config
+		// id -2 and Menu Maid's DLL had 0 registered, yet the MCM menu showed them (NFF among them) - Menu Maid's DLL
+		// finds the MCM scripts by itself and opens them through MenuMaid2.ModSelect. So with Menu Maid the config id says
+		// nothing: every MCM script on a running quest is a menu the player can open.
 		bool MenuMaid() { return GetModuleHandleW(L"MenuMaid2.dll") != nullptr; }
 
-		// MCM scripts attached to quests that registered (config id >= 0) but are not in SkyUI's lists; main thread only
+		// MCM scripts attached to running quests that are not in SkyUI's lists; main thread only
 		void AddMenuMaidConfigs(std::vector<Config>& a_out)
 		{
 			auto* vm = VM::GetSingleton();
@@ -220,9 +221,8 @@ namespace Mcm
 					if (!base) {
 						continue;
 					}
-					const auto* id = o->GetVariable("_configID");
-					if (!id || id->GetSInt() < 0) {
-						continue;  // never registered: a broken MCM, mcm_missing reports it
+					if (!q->IsRunning()) {
+						continue;  // a stopped quest's MCM does not work: mcm_missing reports it
 					}
 					const auto* name = o->GetProperty("ModName");
 					if (!name || !name->IsString() || std::string(name->GetString()).empty()) {
@@ -878,6 +878,8 @@ namespace Mcm
 			return n.empty() ? std::string(id) : n + " (" + id + ")";
 		}
 	}
+
+	bool UsesMenuMaid() { return MenuMaid(); }
 
 	bool Unregistered(std::vector<Orphan>& a_out, std::string& a_error)
 	{

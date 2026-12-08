@@ -47,6 +47,8 @@ namespace Mcm
 		int           configID = -1;
 	};
 	bool Unregistered(std::vector<Orphan>& a_out, std::string& a_error);
+	// Menu Maid 2 (an MCM manager that replaces SkyUI's) is installed: MCMs show through it, not SkyUI's own list
+	bool UsesMenuMaid();
 	// starts the quest if it is stopped, else has the script register again (OnGameReload); waits until SkyUI lists it
 	bool Revive(std::uint32_t a_questFormID, std::string& a_result);
 

@@ -1,2 +1,3 @@
-Version 6
-New: works with Menu Maid 2 (MCM manager). With Menu Maid, MCM menus register with Menu Maid instead of SkyUI's own list, so Mora missed them and wrongly said their MCM was broken (for example Nether's Follower Framework). Mora now finds every MCM that registered with Menu Maid, including ones on other Menu Maid pages and hidden ones, and only reports an MCM as broken when it really failed to register.
+Version 7
+Fixed: with Menu Maid 2, Mora still said most MCM menus (for example NFF) were broken or not registered. Menu Maid finds and opens MCM menus by itself, so SkyUI's own registration says nothing there. Mora now treats every MCM of a running mod as available when Menu Maid 2 is installed, and no longer suggests resetting SkyUI's MCM.
+Fixed: Mora's replies showed ** marks around bold words. They are now plain text.

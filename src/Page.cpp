@@ -475,7 +475,11 @@ namespace Page
 				"changing (say so).\n"
 				"- Resetting stats: say first exactly which stats and to what values (stats shows the \"standard\" value), because skill "
 				"levels and level-up gains are lost. " + Stats::Describe() + "\n"
-				"- If a tool says the F1 menu must stay open on this page, tell the player to keep it open and try again.\n"
+				"- If a tool says the F1 menu must stay open on this page, tell the player to keep it open and try again.\n" +
+				(Mcm::UsesMenuMaid() ? std::string("- This game uses Menu Maid 2, an MCM manager that replaces SkyUI's: MCM menus show and "
+					"work through Menu Maid, so SkyUI's own registration does not matter here. Never suggest resetting SkyUI's MCM "
+					"(setstage SKI_ConfigManagerInstance 1) or mcm_fix; an MCM the list tools show can be read and changed normally.\n") : std::string()) +
+				"- Write plain text: no **bold**, no # headings, no tables.\n"
 				"- CONSOLE: you know Skyrim's console well; check a command's exact name and parameters with console_commands before "
 				"you use or suggest one you are not sure of. Prefer an MCM, F1 or stats tool when one does the job; use console_run "
 				"when the console is the way (items, spells, perks, quests, teleporting, weather, time, unlocking, and so on). Item, "
@@ -1397,6 +1401,17 @@ namespace Page
 					continue;
 				}
 				if (!code) {
+					// the page shows plain text: drop markdown bold/heading marks the AI may still write
+					for (std::size_t at; (at = line.find("**")) != std::string::npos;) {
+						line.erase(at, 2);
+					}
+					while (!line.empty() && line[0] == '#') {
+						line.erase(0, 1);
+						if (!line.empty() && line[0] == ' ') {
+							line.erase(0, 1);
+							break;
+						}
+					}
 					para += (para.empty() ? "" : "\n") + line;
 					continue;
 				}
