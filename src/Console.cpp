@@ -2,6 +2,7 @@
 #include "Console.h"
 
 #include "Util.h"
+#include <MinHook.h>
 
 namespace Console
 {
@@ -39,6 +40,52 @@ namespace Console
 		}
 
 		std::string Str(const char* a_s) { return a_s ? std::string(a_s) : std::string(); }
+
+		// What the console prints while Mora runs a line. ConsoleLog::VPrint is hooked (MinHook, like the F1 hooks); during
+		// Run, on the thread that runs the line, every printed line is copied here before the game's own VPrint shows it.
+		// (Reading the console's text buffer before and after is only the fallback: how the game keeps that buffer is not
+		// known well enough to rely on it.)
+		using VPrint_t = void (*)(RE::ConsoleLog*, const char*, std::va_list);
+		VPrint_t                   g_vprint = nullptr;
+		std::atomic<std::uint32_t> g_captureThread{ 0 };
+		std::string                g_captured;
+
+		void VPrintHook(RE::ConsoleLog* a_this, const char* a_fmt, std::va_list a_args)
+		{
+			if (a_fmt && g_captureThread.load() != 0 && g_captureThread.load() == GetCurrentThreadId()) {
+				std::va_list copy;
+				va_copy(copy, a_args);
+				char      buf[0x1000];
+				const int n = std::vsnprintf(buf, sizeof(buf), a_fmt, copy);
+				va_end(copy);
+				if (n > 0) {
+					g_captured.append(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1));
+					if (g_captured.back() != '\n') {
+						g_captured += '\n';
+					}
+				}
+			}
+			g_vprint(a_this, a_fmt, a_args);
+		}
+
+		bool HookPrint()
+		{
+			static int state = 0;  // 0 not tried, 1 hooked, 2 could not
+			if (state == 0) {
+				state = 2;
+				const auto init = MH_Initialize();  // the F1 hooks usually started MinHook already
+				auto*      target = reinterpret_cast<void*>(REL::Relocation<std::uintptr_t>{ RELOCATION_ID(50180, 51110) }.address());
+				if ((init == MH_OK || init == MH_ERROR_ALREADY_INITIALIZED) &&
+					MH_CreateHook(target, reinterpret_cast<void*>(&VPrintHook), reinterpret_cast<void**>(&g_vprint)) == MH_OK &&
+					MH_EnableHook(target) == MH_OK) {
+					state = 1;
+					spdlog::info("Console: reading what the console prints");
+				} else {
+					spdlog::warn("Console: could not hook the console's print; reading its text buffer instead");
+				}
+			}
+			return state == 1;
+		}
 	}
 
 	std::string Search(const std::vector<std::string>& a_words)
@@ -139,13 +186,30 @@ namespace Console
                 selected = RE::Console::GetSelectedRef();
                 target = selected.get();
             }
+            const bool        hooked = HookPrint();
             auto*             log = RE::ConsoleLog::GetSingleton();
             const std::size_t before = log ? log->buffer.length() : 0;
+            // the console turns this on while it runs a typed line; many commands (getav, getpos, getglobalvalue...) only
+            // print their answer when it is on
+            auto*      tls = RE::GetStaticTLSData();
+            const bool wasConsoleMode = tls && tls->consoleMode;
+            if (tls) {
+                tls->consoleMode = true;
+            }
+            g_captured.clear();
+            g_captureThread = GetCurrentThreadId();
             script->SetCommand(line);
             script->CompileAndRun(target);
-            if (log && log->buffer.c_str() && log->buffer.length() > before) {
+            g_captureThread = 0;
+            if (tls) {
+                tls->consoleMode = wasConsoleMode;
+            }
+            if (hooked && !g_captured.empty()) {
+                printed = std::move(g_captured);
+            } else if (log && log->buffer.c_str() && log->buffer.length() > before) {
                 printed.assign(log->buffer.c_str() + before, log->buffer.length() - before);
             }
+            g_captured.clear();
             delete script;
 		});
 		if (!ran) {
@@ -160,6 +224,6 @@ namespace Console
 		if (printed.size() > 6000) {
 			printed = printed.substr(printed.size() - 6000);
 		}
-		return "ran: " + line + "\nconsole printed: " + (printed.empty() ? "(nothing)" : printed);
+		return "ran: " + line + "\nconsole printed: " + (printed.empty() ? "(nothing: the command ran and printed no reply)" : printed);
 	}
 }

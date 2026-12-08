@@ -1539,6 +1539,19 @@ namespace Page
 						} else {
 							im::TextDisabled("%s", ("  [" + (m.shown.empty() ? m.toolName : m.shown) + "]").c_str());
 						}
+						if (m.toolName == "console_run" && !m.error) {
+							// what the console printed back: shown here as well as given to Mora
+							const auto at = m.text.find("console printed: ");
+							auto       reply = at == std::string::npos ? m.text : m.text.substr(at + 17);
+							if (reply.starts_with("(nothing")) {
+								reply = "Command ran; the console printed no reply.";
+							}
+							im::Indent();
+							im::PushStyleColor(im::ImGuiCol_Text, Mix(0.8f));
+							im::TextWrapped("%s", reply.c_str());
+							im::PopStyleColor();
+							im::Unindent();
+						}
 						break;
 					case ai::Message::Role::kNote:
 						im::TextColored(m.error ? kRed : kYellow, "%s", m.text.c_str());
